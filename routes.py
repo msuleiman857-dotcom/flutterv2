@@ -2928,44 +2928,6 @@ def premium_settle(ref):
         return 'error'
 
 
-# ── what the premium page shows: price, days, features, and who you are ─────
-@app.route('/api/premium/offer', methods=['GET'])
-@jwt_required()
-def premium_offer():
-    me = get_jwt_identity()
-    try:    # webhook never arrived (server asleep)? re-check this user's recent pending orders
-        since = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
-        for o in requests.get(_alert_sb('premium_orders'), headers=_supabase_headers(), timeout=_SB_TIMEOUT,
-                              params={'user_id': f'eq.{me}', 'status': 'eq.pending',
-                                      'created_at': f'gte.{since}', 'select': 'reference',
-                                      'order': 'created_at.desc', 'limit': '2'}).json():
-            premium_settle(o['reference'])
-    except Exception as e:
-        logging.error(f"premium_offer reconcile error: {e}")
-
-    st = premium_status(me)
-    if st is None:
-        return _circle_bad('Could not load premium right now.', 500)
-
-    free, paid = PLAN_LIMITS['free'], PLAN_LIMITS['premium']
-    dur = lambda s: f"{s // 60} minute{'s' if s > 60 else ''}" if s % 60 == 0 else f"{s} seconds"
-    return _circle_ok(
-        is_premium=st['is_premium'], premium_until=st['premium_until'],
-        price_naira=PREMIUM_PRICE, days=PREMIUM_DAYS,
-        period='month' if PREMIUM_DAYS == 30 else f'{PREMIUM_DAYS} days',
-        features=[
-            {'icon': 'circle', 'title': f"Up to {paid['circle_max']} trusted contacts",
-             'detail': f"Free accounts can add {free['circle_max']}."},
-            {'icon': 'alerts', 'title': f"{paid['alerts_per_day']} alerts a day",
-             'detail': f"Free accounts get {free['alerts_per_day']}."},
-            {'icon': 'video', 'title': f"Record up to {dur(paid['max_video_secs'])}",
-             'detail': f"Free recordings stop at {dur(free['max_video_secs'])}."},
-            {'icon': 'map', 'title': 'Live map on every alert',
-             'detail': 'Free accounts see a pin and coordinates.'},
-            {'icon': 'download', 'title': 'Save videos to your phone',
-             'detail': 'Download any video alert you receive.'},
-        ])
-    
 def _read_discount():
     """Whole-number percent off, clamped to 0..99. Bad or missing -> 0."""
     try:
@@ -3102,6 +3064,18 @@ def register_premium_discount(app, limiter, *, sb, headers, timeout, ok, bad,
         except Exception as e:
             logging.error(f"premium_checkout error: {e}")
             return bad('Could not start the payment. Try again.', 500)
+
+
+# Registers /api/premium/offer and /api/premium/checkout (discount-aware).
+register_premium_discount(
+    app, limiter,
+    sb=_alert_sb, headers=_supabase_headers, timeout=_SB_TIMEOUT,
+    ok=_circle_ok, bad=_circle_bad,
+    premium_status=premium_status, premium_settle=premium_settle,
+    plan_limits=PLAN_LIMITS,
+    price=PREMIUM_PRICE, days=PREMIUM_DAYS,
+    kora_api=KORA_API, public_url=PUBLIC_URL,
+)
 
 
 # ── Korapay -> us.  Signed, but we still confirm with Korapay before applying ─
