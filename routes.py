@@ -2965,47 +2965,143 @@ def premium_offer():
             {'icon': 'download', 'title': 'Save videos to your phone',
              'detail': 'Download any video alert you receive.'},
         ])
-
-# ── Pay button: create the order, hand back Korapay's checkout link ─────────
-@app.route('/api/premium/checkout', methods=['POST'])
-@limiter.limit('10 per hour')
-@jwt_required()
-def premium_checkout():
-    me = get_jwt_identity()
-    key = os.getenv('KORAPAY_SECRET_KEY')
-    if not key:
-        return _circle_bad('Payments are not available right now.', 503)
+    
+def _read_discount():
+    """Whole-number percent off, clamped to 0..99. Bad or missing -> 0."""
     try:
-        u = requests.get(_alert_sb('users'), headers=_supabase_headers(), timeout=_SB_TIMEOUT,
-                         params={'id': f'eq.{me}', 'select': 'username,email'}).json()
-        if not u or not u[0].get('email'):
-            return _circle_bad('Your account has no email. Add one first.')
+        d = int(str(os.getenv('PREMIUM_DISCOUNT_PERCENT', '0')).strip() or 0)
+    except (TypeError, ValueError):
+        logging.warning('PREMIUM_DISCOUNT_PERCENT is not a whole number, using 0')
+        return 0
+    return max(0, min(99, d))
 
-        # The price is decided HERE. The app never sends an amount, name or email.
-        ref = str(uuid.uuid4())
-        requests.post(_alert_sb('premium_orders'), headers={**_supabase_headers(), 'Prefer': 'return=minimal'},
-                      timeout=_SB_TIMEOUT,
-                      json={'reference': ref, 'user_id': me, 'amount': PREMIUM_PRICE,
-                            'days': PREMIUM_DAYS}).raise_for_status()
 
-        k = requests.post(f'{KORA_API}/charges/initialize', timeout=20,
-                          headers={'Authorization': f'Bearer {key}'},
-                          json={'reference': ref, 'amount': PREMIUM_PRICE, 'currency': 'NGN',
-                                'narration': 'SafeLens Premium', 'merchant_bears_cost': False,
-                                'redirect_url': f'{PUBLIC_URL}/premium/callback',
-                                'notification_url': f'{PUBLIC_URL}/api/premium/webhook',
-                                'customer': {'name': u[0].get('username') or 'Customer',
-                                             'email': u[0]['email']}})
-        url = (k.json().get('data') or {}).get('checkout_url')
-        if not k.ok or not url:
-            logging.error(f"korapay initialize failed: {k.status_code} {k.text[:300]}")
-            requests.patch(_alert_sb('premium_orders'), headers=_supabase_headers(), timeout=_SB_TIMEOUT,
-                           params={'reference': f'eq.{ref}'}, json={'status': 'failed'})
-            return _circle_bad('Could not reach the payment provider. Try again.', 502)
-        return _circle_ok(checkout_url=url, reference=ref)
-    except Exception as e:
-        logging.error(f"premium_checkout error: {e}")
-        return _circle_bad('Could not start the payment. Try again.', 500)
+# The one variable the rest of the file reads. Change it here (or later make it
+# read from a database row) and the offer, the checkout and the app all follow.
+PREMIUM_DISCOUNT_PERCENT = _read_discount()
+
+# Korapay will not take a charge below its minimum, so never go under this.
+MIN_CHARGE_NAIRA = 100
+
+
+def get_discount_percent():
+    """Single place the discount is read from."""
+    return PREMIUM_DISCOUNT_PERCENT
+
+
+def price_breakdown(original, discount=None):
+    """
+    original (int naira) -> what to show and what to charge.
+    Integer maths only, rounded to the nearest naira, so the number the app
+    shows is always exactly the number Korapay is asked for.
+    """
+    d = get_discount_percent() if discount is None else max(0, min(99, int(discount)))
+    original = int(original)
+    final = (original * (100 - d) + 50) // 100
+    final = max(final, min(original, MIN_CHARGE_NAIRA))
+    if final >= original:                      # nothing actually saved
+        return {'original': original, 'final': original, 'percent': 0, 'saved': 0}
+    saved = original - final
+    if final == MIN_CHARGE_NAIRA and d > 0:    # the floor kicked in: show the real percent
+        d = min(d, max(1, round(saved * 100 / original)))
+    return {'original': original, 'final': final, 'percent': d, 'saved': saved}
+
+
+# ─────────────────────────────────────────────────────────────
+#  ROUTES
+# ─────────────────────────────────────────────────────────────
+def register_premium_discount(app, limiter, *, sb, headers, timeout, ok, bad,
+                              premium_status, premium_settle, plan_limits,
+                              price, days, kora_api, public_url):
+
+    # ── what the premium page shows: price, discount, days, features, who you are
+    @app.route('/api/premium/offer', methods=['GET'])
+    @jwt_required()
+    def premium_offer():
+        me = get_jwt_identity()
+        try:    # webhook never arrived (server asleep)? re-check this user's recent pending orders
+            since = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+            for o in requests.get(sb('premium_orders'), headers=headers(), timeout=timeout,
+                                  params={'user_id': f'eq.{me}', 'status': 'eq.pending',
+                                          'created_at': f'gte.{since}', 'select': 'reference',
+                                          'order': 'created_at.desc', 'limit': '2'}).json():
+                premium_settle(o['reference'])
+        except Exception as e:
+            logging.error(f"premium_offer reconcile error: {e}")
+
+        st = premium_status(me)
+        if st is None:
+            return bad('Could not load premium right now.', 500)
+
+        p = price_breakdown(price)
+        free, paid = plan_limits['free'], plan_limits['premium']
+        dur = lambda s: f"{s // 60} minute{'s' if s > 60 else ''}" if s % 60 == 0 else f"{s} seconds"
+        return ok(
+            is_premium=st['is_premium'], premium_until=st['premium_until'],
+            # price_naira is what the user PAYS. Old app versions that only know
+            # this field therefore still show the right (discounted) amount.
+            price_naira=p['final'],
+            original_price_naira=p['original'],
+            discount_percent=p['percent'],          # 0 = no discount, app hides the card
+            saved_naira=p['saved'],
+            days=days,
+            period='month' if days == 30 else f'{days} days',
+            features=[
+                {'icon': 'circle', 'title': f"Up to {paid['circle_max']} trusted contacts",
+                 'detail': f"Free accounts can add {free['circle_max']}."},
+                {'icon': 'alerts', 'title': f"{paid['alerts_per_day']} alerts a day",
+                 'detail': f"Free accounts get {free['alerts_per_day']}."},
+                {'icon': 'video', 'title': f"Record up to {dur(paid['max_video_secs'])}",
+                 'detail': f"Free recordings stop at {dur(free['max_video_secs'])}."},
+                {'icon': 'map', 'title': 'Live map on every alert',
+                 'detail': 'Free accounts see a pin and coordinates.'},
+                {'icon': 'download', 'title': 'Save videos to your phone',
+                 'detail': 'Download any video alert you receive.'},
+            ])
+
+    # ── Pay button: create the order, hand back Korapay's checkout link ─────
+    @app.route('/api/premium/checkout', methods=['POST'])
+    @limiter.limit('10 per hour')
+    @jwt_required()
+    def premium_checkout():
+        me = get_jwt_identity()
+        key = os.getenv('KORAPAY_SECRET_KEY')
+        if not key:
+            return bad('Payments are not available right now.', 503)
+        try:
+            u = requests.get(sb('users'), headers=headers(), timeout=timeout,
+                             params={'id': f'eq.{me}', 'select': 'username,email'}).json()
+            if not u or not u[0].get('email'):
+                return bad('Your account has no email. Add one first.')
+
+            # The price is decided HERE, discount included. The app never sends
+            # an amount, name or email. The order stores the DISCOUNTED amount,
+            # so premium_settle's "was enough paid?" check compares against it.
+            amount = price_breakdown(price)['final']
+            ref = str(uuid.uuid4())
+            requests.post(sb('premium_orders'), headers={**headers(), 'Prefer': 'return=minimal'},
+                          timeout=timeout,
+                          json={'reference': ref, 'user_id': me, 'amount': amount,
+                                'days': days}).raise_for_status()
+
+            k = requests.post(f'{kora_api}/charges/initialize', timeout=20,
+                              headers={'Authorization': f'Bearer {key}'},
+                              json={'reference': ref, 'amount': amount, 'currency': 'NGN',
+                                    'narration': 'SafeLens Premium', 'merchant_bears_cost': False,
+                                    'redirect_url': f'{public_url}/premium/callback',
+                                    'notification_url': f'{public_url}/api/premium/webhook',
+                                    'customer': {'name': u[0].get('username') or 'Customer',
+                                                 'email': u[0]['email']}})
+            url = (k.json().get('data') or {}).get('checkout_url')
+            if not k.ok or not url:
+                logging.error(f"korapay initialize failed: {k.status_code} {k.text[:300]}")
+                requests.patch(sb('premium_orders'), headers=headers(), timeout=timeout,
+                               params={'reference': f'eq.{ref}'}, json={'status': 'failed'})
+                return bad('Could not reach the payment provider. Try again.', 502)
+            return ok(checkout_url=url, reference=ref, amount_naira=amount)
+        except Exception as e:
+            logging.error(f"premium_checkout error: {e}")
+            return bad('Could not start the payment. Try again.', 500)
 
 
 # ── Korapay -> us.  Signed, but we still confirm with Korapay before applying ─
