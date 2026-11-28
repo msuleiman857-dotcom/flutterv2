@@ -1,5 +1,6 @@
 import os
 import re
+import struct
 import time
 import math
 import eventlet.tpool
@@ -26,7 +27,7 @@ from flask_cors import CORS
 import firebase_admin
 from firebase_admin import credentials, messaging, storage
 from firebase_admin import auth as firebase_auth
-from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity, get_jwt
+from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity, get_jwt, verify_jwt_in_request
 from cryptography.fernet import Fernet
 import uuid    
 from security import (
@@ -196,6 +197,94 @@ limiter = Limiter(
     app=app,
     default_limits=[]
 )
+
+
+# ── upload hardening helpers ────────────────────────────────────────────────
+_FREE_MAX_VIDEO_BYTES = 60 * 1024 * 1024      # free plan cap (premium keeps _ALERT_MAX_VIDEO_BYTES)
+_MAX_THUMB_BYTES      = 1024 * 1024           # a 480px jpeg is far below this
+_DURATION_GRACE_SECS  = 5                     # recorder stop latency
+_MAX_BYTES_PER_SEC    = 10 * 1024 * 1024      # catches grossly forged headers; lower it once you know your bitrate
+
+_UPLOAD_NAME_RE = re.compile(
+    r'alert-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.(mp4|mov|jpg)')
+_UPLOAD_MIME = {'mp4': 'video/mp4', 'mov': 'video/quicktime', 'jpg': 'image/jpeg'}
+
+
+def _user_key():
+    """Rate-limit per logged-in user (falls back to IP), so users behind one
+    proxy address don't share a single bucket."""
+    try:
+        verify_jwt_in_request(optional=True)
+        return get_jwt_identity() or get_remote_address()
+    except Exception:
+        return get_remote_address()
+
+
+def _r2_range(key, start, end):
+    """Read a few bytes of an R2 object (never the whole file)."""
+    def _go():
+        obj = r2.get_object(Bucket=os.getenv('R2_BUCKET_NAME'), Key=key,
+                            Range=f'bytes={start}-{end}')
+        return obj['Body'].read()
+    return eventlet.tpool.execute(_go)
+
+
+def _mvhd_secs(buf):
+    """Duration in seconds from the children of a 'moov' box, or None."""
+    i = 0
+    while i + 8 <= len(buf):
+        size, typ = struct.unpack('>I4s', buf[i:i + 8])
+        hl = 8
+        if size == 1:
+            size = struct.unpack('>Q', buf[i + 8:i + 16])[0]
+            hl = 16
+        elif size == 0:
+            size = len(buf) - i
+        if size < hl:
+            return None
+        if typ == b'mvhd':
+            d = buf[i + hl:i + size]
+            if d[0] == 1:                                   # 64-bit version
+                timescale, dur = struct.unpack('>IQ', d[20:32])
+            else:                                           # 32-bit version
+                timescale, dur = struct.unpack('>II', d[12:20])
+            return dur / timescale if timescale else None
+        i += size
+    return None
+
+
+def _mp4_duration_secs(key, size):
+    """Length of an mp4/mov in seconds, read from its header with a few tiny
+    range requests. None = could not be read (caller then relies on size caps)."""
+    try:
+        pos = 0
+        for _ in range(64):                                 # real files have a handful of top-level boxes
+            if pos + 8 > size:
+                return None
+            head = _r2_range(key, pos, pos + 15)
+            if len(head) < 8:
+                return None
+            box_size, box_type = struct.unpack('>I4s', head[:8])
+            hl = 8
+            if box_size == 1:
+                if len(head) < 16:
+                    return None
+                box_size = struct.unpack('>Q', head[8:16])[0]
+                hl = 16
+            elif box_size == 0:
+                box_size = size - pos
+            if box_size < hl:
+                return None
+            if box_type == b'moov':
+                if box_size - hl > 8 * 1024 * 1024:
+                    return None
+                return _mvhd_secs(_r2_range(key, pos + hl, pos + box_size - 1))
+            pos += box_size
+        return None
+    except Exception as e:
+        logging.warning(f"mp4 duration read failed for {key}: {e}")
+        return None
+
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - SECURITY - %(levelname)s - %(message)s')
 
@@ -1275,16 +1364,37 @@ def get_conversations(user_id):
         return jsonify({"status": "error", "message": "An internal server error occurred"}), 500
 
 @app.route('/api/get-upload-url', methods=['POST'])
+@limiter.limit("60 per hour", key_func=_user_key)
 @jwt_required()
 def get_upload_url():
     data = request.get_json(silent=True) or {}
-    filename  = data.get('filename')
-    mime_type = data.get('mime_type')
-    user_id   = get_jwt_identity()
-    if not filename or not mime_type:
-        return jsonify({'success': False, 'message': 'filename and mime_type required'}), 400
+    filename  = str(data.get('filename') or '')
+    mime_type = str(data.get('mime_type') or '')
+    me        = get_jwt_identity()
 
-    storage_path = f"posts/{user_id}/{filename}"
+    # Only the exact names the app really uses, with the matching type.
+    m = _UPLOAD_NAME_RE.fullmatch(filename)
+    if not m or _UPLOAD_MIME.get(m.group(2)) != mime_type:
+        return jsonify({'success': False, 'message': 'Invalid file'}), 400
+    alert_key = m.group(1)
+
+    # The alert must already exist, be MINE, and not have its video attached yet.
+    try:
+        res = _sb.get(_alert_sb('messages'), headers=_supabase_headers(), timeout=_SB_TIMEOUT,
+                      params={'sender_id': f'eq.{me}', 'alert_key': f'eq.{alert_key}',
+                              'select': 'media_content', 'limit': '50'})
+        res.raise_for_status()
+        rows = res.json()
+    except Exception as e:
+        logging.error(f"get_upload_url lookup error: {e}")
+        return jsonify({'success': False, 'message': 'Try again shortly'}), 503
+    if not rows:
+        # e.g. the phone was offline when the alert fired. The app keeps the job and retries.
+        return jsonify({'success': False, 'message': 'Alert not found yet'}), 404
+    if any(r.get('media_content') for r in rows):
+        return jsonify({'success': False, 'message': 'Already attached'}), 409
+
+    storage_path = f"posts/{me}/{filename}"
     try:
         signed_url = eventlet.tpool.execute(
             r2.generate_presigned_url,
@@ -1294,7 +1404,7 @@ def get_upload_url():
                 'Key': storage_path,
                 'ContentType': mime_type,
             },
-            ExpiresIn=900,
+            ExpiresIn=300,                      # was 900; the app starts the upload right away
         )
         public_url = f"{os.getenv('R2_PUBLIC_URL_BASE')}/{storage_path}"
         return jsonify({
@@ -1306,7 +1416,8 @@ def get_upload_url():
     except Exception as e:
         logging.error(f"get_upload_url error: {e}")
         return jsonify({'success': False, 'message': 'Internal server error'}), 500
-        
+
+
 @app.route('/api/messages/<string:user_id>/<string:other_id>', methods=['GET'])
 @jwt_required()
 def get_private_messages(user_id, other_id):
@@ -2635,7 +2746,7 @@ def fire_alert():
         return bad("Server error", 500)
 
 @app.route('/api/alert/attach-media', methods=['POST'])
-@limiter.limit("30 per hour")
+@limiter.limit("30 per hour", key_func=_user_key)
 @jwt_required()
 def alert_attach_media():
     me = get_jwt_identity()
@@ -2653,14 +2764,57 @@ def alert_attach_media():
         return _circle_bad("Invalid video link")
 
     key = media_url[len(base) + 1:]
+    thumb_key = key.rsplit('.', 1)[0] + '.jpg'
+    bucket = os.getenv('R2_BUCKET_NAME')
+
+    def drop(k):
+        try:
+            eventlet.tpool.execute(r2.delete_object, Bucket=bucket, Key=k)
+        except Exception as e:
+            logging.warning(f"could not delete {k}: {e}")
+
+    def reject(reason):
+        # Remove the rejected upload (and its thumbnail) so nothing piles up.
+        drop(key)
+        drop(thumb_key)
+        logging.warning(f"attach-media rejected for {me}: {reason}")
+        # success=True on purpose: the app only discards a queued upload on
+        # success, and a permanent rejection must not be retried (and the file
+        # re-uploaded) forever. attached=False tells the truth to anyone reading.
+        return _circle_ok(attached=False, reason=reason)
+
     try:
         try:
-            head = eventlet.tpool.execute(r2.head_object, Bucket=os.getenv('R2_BUCKET_NAME'), Key=key)
+            head = eventlet.tpool.execute(r2.head_object, Bucket=bucket, Key=key)
         except Exception:
             return _circle_bad("Upload not found. Please try again.")
         size = int(head.get('ContentLength', 0))
-        if size <= 0 or size > _ALERT_MAX_VIDEO_BYTES:
-            return _circle_bad("Video has an invalid size.")
+
+        # Plan lookup failed: do NOT delete anything. The app keeps the job and retries.
+        st = premium_status(me)
+        if st is None:
+            return _circle_bad("Please try again shortly.", 503)
+
+        cap = _ALERT_MAX_VIDEO_BYTES if st['is_premium'] else _FREE_MAX_VIDEO_BYTES
+        if size <= 0 or size > cap:
+            return reject('size')
+
+        # Real length from the file's own header (a few bytes, not a download).
+        secs = _mp4_duration_secs(key, size)
+        if secs and secs > 0:
+            if secs > st['plan']['max_video_secs'] + _DURATION_GRACE_SECS:
+                return reject('duration')
+            if size / secs > _MAX_BYTES_PER_SEC:
+                return reject('bitrate')
+        # secs is None/0 (unreadable header): the size cap above is the limit.
+
+        # Thumbnail: just keep it small. Missing is fine.
+        try:
+            t = eventlet.tpool.execute(r2.head_object, Bucket=bucket, Key=thumb_key)
+            if int(t.get('ContentLength', 0)) > _MAX_THUMB_BYTES:
+                drop(thumb_key)
+        except Exception:
+            pass
 
         res = requests.patch(
             _alert_sb('messages'),
