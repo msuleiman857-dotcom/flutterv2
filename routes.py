@@ -44,6 +44,7 @@ from cryptography.exceptions import InvalidSignature
 import secrets
 from urllib.parse import urlencode
 from flask import redirect, session, abort, Response
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 WEBHOOK_PUBLIC_KEY = os.getenv("WEBHOOK_PUBLIC_KEY")
 
@@ -182,6 +183,7 @@ ENCRYPTION_KEY = os.getenv("ENCRYPTION_KEY")
 fernet = Fernet(ENCRYPTION_KEY)
 
 app = Flask(__name__)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 CORS(app)
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode='eventlet')
 
