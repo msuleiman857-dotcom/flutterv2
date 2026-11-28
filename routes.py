@@ -5,51 +5,163 @@ import time
 import math
 import eventlet.tpool
 os.environ['EVENTLET_NO_GREENDNS'] = 'yes'
-
 import eventlet
 eventlet.monkey_patch()
-import boto3
 
-from flask import Flask, request, jsonify
 import hmac
 import hashlib
-from database_connector import generate_reset_code
+import logging
+import json
+from datetime import datetime, timedelta, timezone
+import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import base64
+import secrets
+from urllib.parse import urlencode
+
+import boto3
+from flask import Flask, request, jsonify
 from flask_limiter import Limiter
 from flask_socketio import SocketIO
 from flask_limiter.util import get_remote_address
-import logging
-import json
 import requests
 from dotenv import load_dotenv
-from email_security import send_reset_email, send_verify_email
-from datetime import datetime, timedelta, timezone
 from flask_cors import CORS
 import firebase_admin
 from firebase_admin import credentials, messaging, storage
 from firebase_admin import auth as firebase_auth
 from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity, get_jwt, verify_jwt_in_request
 from cryptography.fernet import Fernet
-import uuid    
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding
+from cryptography.exceptions import InvalidSignature
+from flask import redirect, session, abort, Response
+from werkzeug.middleware.proxy_fix import ProxyFix
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+from database_connector import generate_reset_code
+from email_security import send_reset_email, send_verify_email
 from security import (
     hash_password, is_valid_email_format, is_valid_username,
     verify_bot_token, generate_pow_challenge, verify_pow, is_suspicious_request,
     dummy_verify, verify_password
 )
-from concurrent.futures import ThreadPoolExecutor, as_completed
-import base64
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding
-from cryptography.exceptions import InvalidSignature
 
-import secrets
-from urllib.parse import urlencode
-from flask import redirect, session, abort, Response
-from werkzeug.middleware.proxy_fix import ProxyFix
-
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
+load_dotenv(os.path.expanduser("~/flas/.env"))
 
 WEBHOOK_PUBLIC_KEY = os.getenv("WEBHOOK_PUBLIC_KEY")
+FLASK_SECRET_KEY = os.getenv("FLASK_SECRET_KEY")
+BRIDGE_KEY = os.getenv("BRIDGE_KEY")
+ENCRYPTION_KEY = os.getenv("ENCRYPTION_KEY")
+KORA_API = (os.getenv('KORA_API'))
+PREMIUM_PRICE = int(os.getenv('PREMIUM_PRICE_NAIRA'))
+PREMIUM_DAYS = int(os.getenv('PREMIUM_DAYS'))
+PUBLIC_URL = (os.getenv('PUBLIC_BASE_URL'))
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+FIREBASE_KEY_PATH = os.path.join(BASE_DIR, "firebase")
+_SB_TIMEOUT = 8
+_PIC_TTL = 600
+_FREE_MAX_VIDEO_BYTES = 60 * 1024 * 1024
+_MAX_THUMB_BYTES = 1024 * 1024
+_DURATION_GRACE_SECS = 5
+_MAX_BYTES_PER_SEC = 10 * 1024 * 1024
+_UPLOAD_MIME = {'mp4': 'video/mp4', 'mov': 'video/quicktime', 'jpg': 'image/jpeg'}
+_CIRCLE_MAX_PENDING = 30
+_ALERT_MAX_VIDEO_BYTES = 150 * 1024 * 1024
+MIN_CHARGE_NAIRA = 100
+_pic_cache = {}
+active_users = {}
+premium_cache = {}
+
+_UPLOAD_NAME_RE = re.compile(
+    r'alert-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.(mp4|mov|jpg)')
+
+PLAN_LIMITS = {
+    'free':    {'circle_max': 2,  'alerts_per_day': 3,  'max_video_secs': 30,
+                'can_download': False, 'can_use_map': False},
+    'premium': {'circle_max': 10, 'alerts_per_day': 30, 'max_video_secs': 120,
+                'can_download': True,  'can_use_map': True},
+}
+
+_PREMIUM_PAGES = {
+    'paid':      ('#8fd9b6', 'Payment received', 'Premium is active. You can close this tab and go back to SafeLens.'),
+    'pending':   ('#f5b942', 'Payment is processing', 'This can take a minute. Go back to SafeLens and tap Check again.'),
+    'error':     ('#f5b942', 'We could not confirm it yet', 'Go back to SafeLens and tap Check again in a minute.'),
+    'failed':    ('#f2735b', 'Payment did not go through', 'Go back to SafeLens to try again.'),
+    'underpaid': ('#f2735b', 'Amount was too low', 'The amount received was less than the price. Please contact support.'),
+    'unknown':   ('#f2735b', 'Link not recognised', 'Go back to SafeLens and start again.'),
+}
+
+
+def _read_discount():
+    """Whole-number percent off, clamped to 0..99. Bad or missing -> 0."""
+    try:
+        d = int(str(os.getenv('PREMIUM_DISCOUNT_PERCENT', '0')).strip() or 0)
+    except (TypeError, ValueError):
+        logging.warning('PREMIUM_DISCOUNT_PERCENT is not a whole number, using 0')
+        return 0
+    return max(0, min(99, d))
+
+
+PREMIUM_DISCOUNT_PERCENT = _read_discount()
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - SECURITY - %(levelname)s - %(message)s')
+
+if not firebase_admin._apps:
+    try:
+        firebase_env_creds = os.getenv("FIREBASE_CREDENTIALS")
+
+        if firebase_env_creds:
+            cred_dict = json.loads(firebase_env_creds)
+            cred = credentials.Certificate(cred_dict)
+            firebase_admin.initialize_app(cred, {'storageBucket': 'flutterv2-98784.firebasestorage.app'})
+            print("🔥 Firebase initialized successfully via Environment Variable!")
+
+        else:
+            print("⚠️ Firebase init failed: No credentials found in ENV or File.")
+
+    except Exception as e:
+        print(f"⚠️ Firebase init failed: {e}")
+
+if not firebase_admin._apps:
+    try:
+        if FIREBASE_KEY_PATH and os.path.exists(FIREBASE_KEY_PATH):
+            cred = credentials.Certificate(FIREBASE_KEY_PATH)
+            firebase_admin.initialize_app(cred)
+            print("🔥 Firebase initialized successfully!")
+        else:
+            print("⚠️ Firebase init failed: Path not found or not set in .env")
+    except Exception as e:
+        print(f"⚠️ Firebase init failed (Check your JSON file): {e}")
+
+r2 = boto3.client(
+    's3',
+    endpoint_url=f"https://{os.getenv('R2_ACCOUNT_ID')}.r2.cloudflarestorage.com",
+    aws_access_key_id=os.getenv('R2_ACCESS_KEY_ID'),
+    aws_secret_access_key=os.getenv('R2_SECRET_ACCESS_KEY'),
+    region_name='auto',
+)
+_sb = requests.Session()
+_sb.mount("https://", HTTPAdapter(
+    pool_connections=10,
+    pool_maxsize=50,
+    max_retries=Retry(connect=2, read=0, status=0, redirect=0, backoff_factor=0.2),
+))
+fernet = Fernet(ENCRYPTION_KEY)
+app = Flask(__name__)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=3, x_proto=1)
+socketio = SocketIO(app, cors_allowed_origins="*", async_mode='eventlet')
+app.config['SECRET_KEY'] = FLASK_SECRET_KEY
+app.config["JWT_SECRET_KEY"] = os.getenv("JWT_SECRET_KEY")
+app.config["JWT_ACCESS_TOKEN_EXPIRES"] = timedelta(days=7)
+jwt = JWTManager(app)
+limiter = Limiter(
+    get_remote_address,
+    app=app,
+    default_limits=[]
+)
+
 
 def verify_webhook_signature(payload, signature_header, public_key_pem):
     try:
@@ -68,15 +180,6 @@ def verify_webhook_signature(payload, signature_header, public_key_pem):
     except InvalidSignature:
         return False
 
-r2 = boto3.client(
-    's3',
-    endpoint_url=f"https://{os.getenv('R2_ACCOUNT_ID')}.r2.cloudflarestorage.com",
-    aws_access_key_id=os.getenv('R2_ACCESS_KEY_ID'),
-    aws_secret_access_key=os.getenv('R2_SECRET_ACCESS_KEY'),
-    region_name='auto',
-)
-
-load_dotenv(os.path.expanduser("~/flas/.env"))
 
 def _supabase_headers():
     return {
@@ -84,18 +187,6 @@ def _supabase_headers():
         "Authorization": f"Bearer {os.getenv('SUPABASE_SERVICE_KEY')}",
         "Content-Type": "application/json",
     }
-
-_sb = requests.Session()
-_sb.mount("https://", HTTPAdapter(
-    pool_connections=10,
-    pool_maxsize=50,
-    max_retries=Retry(connect=2, read=0, status=0, redirect=0, backoff_factor=0.2),
-))
-_SB_TIMEOUT = 8  # seconds, so a slow Supabase call can't hang a request forever
-
-# Sender profile pics are looked up on every message; cache them for 10 min.
-_pic_cache = {}  # user_id -> (profile_pic_url, expires_at)
-_PIC_TTL = 600
 
 
 def _get_profile_pic(user_id):
@@ -119,75 +210,7 @@ def _get_profile_pic(user_id):
         logging.warning(f"Could not fetch profile pic for {uid}: {e}")
     return None
 
-FLASK_SECRET_KEY = os.getenv("FLASK_SECRET_KEY")
-BRIDGE_KEY = os.getenv("BRIDGE_KEY")
-KORA_API = (os.getenv('KORA_API'))
-PREMIUM_PRICE = int(os.getenv('PREMIUM_PRICE_NAIRA'))
-PREMIUM_DAYS = int(os.getenv('PREMIUM_DAYS'))
-PUBLIC_URL = (os.getenv('PUBLIC_BASE_URL'))
-
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-FIREBASE_KEY_PATH = os.path.join(BASE_DIR, "firebase")
-if not firebase_admin._apps:
-    try:
-        # 1. Try to load credentials from an Environment Variable first (For Render)
-        firebase_env_creds = os.getenv("FIREBASE_CREDENTIALS")
-        
-        if firebase_env_creds:
-            cred_dict = json.loads(firebase_env_creds)
-            cred = credentials.Certificate(cred_dict)
-            firebase_admin.initialize_app(cred, {'storageBucket': 'flutterv2-98784.firebasestorage.app'})
-            print("🔥 Firebase initialized successfully via Environment Variable!")
-            
-        else:
-            print("⚠️ Firebase init failed: No credentials found in ENV or File.")
-            
-    except Exception as e:
-        print(f"⚠️ Firebase init failed: {e}")
-
-if not firebase_admin._apps:
-    try:
-        if FIREBASE_KEY_PATH and os.path.exists(FIREBASE_KEY_PATH):
-            cred = credentials.Certificate(FIREBASE_KEY_PATH)
-            firebase_admin.initialize_app(cred)
-            print("🔥 Firebase initialized successfully!")
-        else:
-            print("⚠️ Firebase init failed: Path not found or not set in .env")
-    except Exception as e:
-        print(f"⚠️ Firebase init failed (Check your JSON file): {e}")
-
-ENCRYPTION_KEY = os.getenv("ENCRYPTION_KEY")
-
-fernet = Fernet(ENCRYPTION_KEY)
-
-app = Flask(__name__)
-app.wsgi_app = ProxyFix(app.wsgi_app, x_for=3, x_proto=1)
 CORS(app)
-socketio = SocketIO(app, cors_allowed_origins="*", async_mode='eventlet')
-
-app.config['SECRET_KEY'] = FLASK_SECRET_KEY
-app.config["JWT_SECRET_KEY"] = os.getenv("JWT_SECRET_KEY")
-app.config["JWT_ACCESS_TOKEN_EXPIRES"] = timedelta(days=7)
-jwt = JWTManager(app)
-active_users = {}
-premium_cache = {}
-
-limiter = Limiter(
-    get_remote_address,
-    app=app,
-    default_limits=[]
-)
-
-
-# ── upload hardening helpers ────────────────────────────────────────────────
-_FREE_MAX_VIDEO_BYTES = 60 * 1024 * 1024      # free plan cap (premium keeps _ALERT_MAX_VIDEO_BYTES)
-_MAX_THUMB_BYTES      = 1024 * 1024           # a 480px jpeg is far below this
-_DURATION_GRACE_SECS  = 5                     # recorder stop latency
-_MAX_BYTES_PER_SEC    = 10 * 1024 * 1024      # catches grossly forged headers; lower it once you know your bitrate
-
-_UPLOAD_NAME_RE = re.compile(
-    r'alert-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.(mp4|mov|jpg)')
-_UPLOAD_MIME = {'mp4': 'video/mp4', 'mov': 'video/quicktime', 'jpg': 'image/jpeg'}
 
 
 def _user_key():
@@ -234,9 +257,9 @@ def _mvhd_secs(buf):
             return None
         if typ == b'mvhd':
             d = buf[i + hl:i + size]
-            if d[0] == 1:                                   # 64-bit version
+            if d[0] == 1:
                 timescale, dur = struct.unpack('>IQ', d[20:32])
-            else:                                           # 32-bit version
+            else:
                 timescale, dur = struct.unpack('>II', d[12:20])
             return dur / timescale if timescale else None
         i += size
@@ -248,7 +271,7 @@ def _mp4_duration_secs(key, size):
     range requests. None = could not be read (caller then relies on size caps)."""
     try:
         pos = 0
-        for _ in range(64):                                 # real files have a handful of top-level boxes
+        for _ in range(64):
             if pos + 8 > size:
                 return None
             head = _r2_range(key, pos, pos + 15)
@@ -276,17 +299,14 @@ def _mp4_duration_secs(key, size):
         return None
 
 
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - SECURITY - %(levelname)s - %(message)s')
-
 @socketio.on('connect')
 def handle_connect():
-    # Grab the user_id from the Flutter connection request
     user_id = request.args.get('user_id')
     if user_id:
         active_users[user_id] = request.sid
         print(f"User {user_id} connected! Active users: {len(active_users)}")
-        # Warm the profile-pic cache so their first message doesn't pay for it.
         socketio.start_background_task(_get_profile_pic, user_id)
+
 
 @socketio.on('disconnect')
 def handle_disconnect():
@@ -296,13 +316,16 @@ def handle_disconnect():
             print(f"User {uid} disconnected.")
             break
 
+
 @app.route('/')
 def base():
     return jsonify({"status": "haha"}), 200
 
+
 @app.get('/health')
 def health():
     return {'status': 'ok'}
+
 
 @jwt.token_in_blocklist_loader
 def check_if_token_revoked(jwt_header, jwt_payload):
@@ -316,9 +339,8 @@ def check_if_token_revoked(jwt_header, jwt_payload):
         )
         return res.status_code == 200 and len(res.json()) > 0
     except requests.exceptions.RequestException:
-        # Supabase hiccup shouldn't lock every logged-in user out of the
-        # entire app — fail open (treat as not-revoked) rather than closed.
         return False
+
 
 @app.route('/api/logout', methods=['POST'])
 @jwt_required()
@@ -344,6 +366,7 @@ def logout():
         logging.error(f"logout request error for {user_id}: {e}")
         return jsonify({"status": "error", "message": "Logout failed. Please try again."}), 500
 
+
 @app.route('/api/firebase-token', methods=['GET'])
 @jwt_required()
 def get_firebase_token():
@@ -354,6 +377,7 @@ def get_firebase_token():
     except Exception as e:
         logging.error(f"firebase token error: {e}")
         return jsonify({'success': False, 'message': 'Internal server error'}), 500
+
 
 @app.route('/api/upload-profile-pic', methods=['POST'])
 @jwt_required()
@@ -366,8 +390,6 @@ def upload_profile_pic():
         if not file:
             return jsonify({'success': False, 'message': 'No file provided'}), 400
 
-        # Always saved as profile.jpg so each user has exactly one
-        # profile picture file, overwritten on every new upload.
         storage_path = f"profile/{user_id}/profile.jpg"
         url = f"{os.getenv('SUPABASE_URL')}/storage/v1/object/meetup/{storage_path}"
         headers = {
@@ -381,8 +403,6 @@ def upload_profile_pic():
         response = requests.post(url, headers=headers, data=file_bytes)
 
         if response.status_code in (200, 201):
-            # Cache-bust so the new image shows immediately instead of
-            # browsers/clients serving a stale cached copy of profile.jpg
             public_url = (
                 f"{os.getenv('SUPABASE_URL')}/storage/v1/object/public/meetup/{storage_path}"
                 f"?t={int(time.time())}"
@@ -394,6 +414,7 @@ def upload_profile_pic():
     except Exception as e:
         logging.error(f"upload_profile_pic error: {e}")
         return jsonify({'success': False, 'message': 'Internal server error'}), 500
+
 
 def get_payout_status(reference, kora_headers, kora_api_base, timeout=15):
     """
@@ -449,6 +470,7 @@ def get_public_profile(user_id):
         logging.error(f"get_public_profile error: {e}")
         return jsonify({"status": "error", "success": False, "message": "Internal server error"}), 500
 
+
 @app.route('/api/user_profile/<string:user_id>', methods=['GET'])
 @jwt_required()
 def get_user_profile(user_id):
@@ -463,7 +485,6 @@ def get_user_profile(user_id):
             "Authorization": f"Bearer {supabase_key}"
         }
 
-        # Fetch user fields
         user_res = requests.get(
             f"{supabase_url}/rest/v1/users",
             headers=headers,
@@ -474,7 +495,6 @@ def get_user_profile(user_id):
 
         data = user_res.json()[0]
 
-        # ✅ FIX: Also fetch linked bank details
         bank_res = requests.get(
             f"{supabase_url}/rest/v1/linked_bank",
             headers=headers,
@@ -493,6 +513,7 @@ def get_user_profile(user_id):
     except Exception as e:
         logging.error(f"get_user_profile error: {e}")
         return jsonify({"status": "error", "message": "Internal server error"}), 500
+
 
 @app.route('/api/update_location', methods=['POST'])
 @jwt_required()
@@ -528,6 +549,7 @@ def update_location():
     except Exception as e:
         logging.error(f"update_location error: {e}")
         return jsonify({"success": False}), 500
+
 
 @app.route('/api/user_location/<string:user_id>', methods=['GET'])
 @jwt_required()
@@ -580,6 +602,7 @@ def get_user_location(user_id):
         logging.error(f"get_user_location error: {e}")
         return jsonify({"success": False}), 500
 
+
 def _haversine_km(lat1, lon1, lat2, lon2):
     """Straight-line distance in km between two lat/lng points."""
     R = 6371.0
@@ -607,22 +630,18 @@ def api_update_token():
         return jsonify({"status": "error", "message": "Missing user_id or fcm_token"}), 400
 
     try:
-        # ✨ HTTPS FIREWALL BYPASS ✨
         url = f"{os.getenv('SUPABASE_URL')}/rest/v1/users"
         headers = {
             "apikey": os.getenv('SUPABASE_SERVICE_KEY'),
             "Authorization": f"Bearer {os.getenv('SUPABASE_SERVICE_KEY')}",
             "Content-Type": "application/json",
-            "Prefer": "return=minimal" # Tells Supabase not to send the whole user row back
+            "Prefer": "return=minimal"
         }
 
-        # Tell Supabase which user to update (WHERE id = user_id)
         params = {"id": f"eq.{user_id}"}
 
-        # The data we are updating (SET fcm_token = fcm_token)
         payload = {"fcm_token": fcm_token}
 
-        # Use requests.patch to UPDATE data
         response = requests.patch(url, headers=headers, params=params, json=payload)
 
         if response.status_code in [200, 204]:
@@ -635,12 +654,12 @@ def api_update_token():
         logging.error(f"Failed to update token: {e}")
         return jsonify({"status": "error", "message": "An internal server error occurred"}), 500
 
+
 @app.route('/api/login', methods=['POST'])
 @limiter.limit("70 per minute")
 def api_login():
     client_ip = request.remote_addr
 
-    # 1. ANOMALY DETECTION (Block direct IP access & malicious scripts)
     '''if is_suspicious_request(request):
         logging.warning(f"Suspicious login dropped from IP: {client_ip}")
         return jsonify({"status": "error", "message": "Not found"}), 404'''
@@ -658,18 +677,14 @@ def api_login():
     bot_token = str(data.get("captcha_token", ""))
     pow_challenge_id = str(data.get("pow_challenge_id", ""))
     pow_answer = str(data.get("pow_answer", ""))
-    
-    # ✨ NEW: Grab the location from the incoming Flutter payload. 
-    # Fallback safely to "Unknown" if the user denied permission on the frontend.
-    user_latitude = data.get("latitude")   # NEW
+
+    user_latitude = data.get("latitude")
     user_longitude = data.get("longitude")
 
-    # Input length limits to prevent extreme payload DoS
     if len(identifier) < 3 or not (1 <= len(password) <= 128):
         return jsonify({'status': 'error', 'message': 'Invalid credentials'}), 401
 
     try:
-        # SUPABASE REST API CONFIG
         url = f"{os.getenv('SUPABASE_URL')}/rest/v1/users"
         headers = {
             "apikey": os.getenv('SUPABASE_SERVICE_KEY'),
@@ -677,14 +692,12 @@ def api_login():
             "Content-Type": "application/json"
         }
 
-        # 3. FETCH USER BY IDENTIFIER ONLY
         params = {"select": "*"}
         if '@' in identifier:
             params["email"] = f"eq.{identifier}"
         else:
             params["username"] = f"eq.{identifier}"
 
-        # Send the web request to Supabase
         response = requests.get(url, headers=headers, params=params)
 
         if response.status_code != 200:
@@ -694,7 +707,6 @@ def api_login():
         data = response.json()
         user = data[0] if len(data) > 0 else None
 
-        # 4. TIMING ATTACK MITIGATION & PASSWORD VERIFICATION
         is_valid_login = False
 
         if user:
@@ -702,11 +714,9 @@ def api_login():
         else:
             dummy_verify(password)
 
-        # 5. FINAL DECISION
         if is_valid_login:
             access_token = create_access_token(identity=str(user['id']))
-        
-            # ✅ FIX: Fetch linked bank at login and include in response
+
             bank_no = None
             bank_institution = None
             try:
@@ -721,15 +731,15 @@ def api_login():
                     bank_institution = bank.get('bank_name')
             except Exception as bank_err:
                 logging.error(f"Bank fetch at login failed: {bank_err}")
-        
+
             return jsonify({
                 'status': 'success',
                 'username': user['username'],
                 'id': user['id'],
                 'access_token': access_token,
                 'kyc': user.get('kyc', False),
-                'bank_kyc': user.get('bank_kyc', False),        # ✅ NEW
-                'customer_id': user.get('customer_id'),          # ✅ NEW
+                'bank_kyc': user.get('bank_kyc', False),
+                'customer_id': user.get('customer_id'),
                 'bank_no': bank_no,
                 'bank_institution': bank_institution
             }), 200
@@ -743,15 +753,18 @@ def api_login():
         logging.error(f"Full traceback: {traceback.format_exc()}")
         return jsonify({'status': 'error', 'message': 'An internal server error occurred'}), 500
 
+
 @app.errorhandler(429)
 def ratelimit_handler(e):
     return jsonify({"status": "error","message": "Too many requests. Please try again later."}), 429
+
 
 @app.route('/api/register/challenge', methods=['GET'])
 def get_challenge():
     """Client must call this first to get a CPU puzzle to solve."""
     challenge = generate_pow_challenge()
     return jsonify(challenge), 200
+
 
 @app.route('/api/register', methods=['POST'])
 @limiter.limit("5 per minute")
@@ -777,39 +790,34 @@ def api_register():
         return jsonify({"status": "error", "message": "Password must be 8-128 characters."}), 400
 
     try:
-        # 1. Check if user already exists (Email OR Username)
         url_users = f"{os.getenv('SUPABASE_URL')}/rest/v1/users"
         headers = {
             "apikey": os.getenv('SUPABASE_SERVICE_KEY'),
             "Authorization": f"Bearer {os.getenv('SUPABASE_SERVICE_KEY')}",
             "Content-Type": "application/json"
         }
-        
-        # Supabase 'or' syntax checks both conditions in a single query
+
         params = {
             "or": f"(email.eq.{email},username.eq.{username})",
-            "select": "email,username" 
+            "select": "email,username"
         }
-        
+
         check_user = requests.get(url_users, headers=headers, params=params)
-        
+
         if check_user.status_code == 200:
             existing_users = check_user.json()
             if len(existing_users) > 0:
-                # Figure out exactly which field caused the conflict
                 conflict = existing_users[0]
                 if conflict.get('email') == email:
                     return jsonify({"status": "error", "message": "An account with this email already exists."}), 409
                 else:
                     return jsonify({"status": "error", "message": "This username is already taken."}), 409
 
-        # 2. Generate OTP and Expiry Time
-        otp_code = generate_reset_code() # Reusing your secure generator
-        
-        # 3. Store OTP in verify_email table (UPSERT to overwrite if they request again)
+        otp_code = generate_reset_code()
+
         url_verify = f"{os.getenv('SUPABASE_URL')}/rest/v1/verify_email"
-        headers["Prefer"] = "resolution=merge-duplicates" # Overwrite if email exists
-        
+        headers["Prefer"] = "resolution=merge-duplicates"
+
         payload = {
             "email": email,
             "verification_code": otp_code,
@@ -820,9 +828,8 @@ def api_register():
         response = requests.post(url_verify, headers=headers, json=payload, params=params_upsert)
 
         if response.status_code in (200, 201):
-            # 4. Send the email using your existing function
             send_verify_email(email, otp_code)
-            
+
             return jsonify({
                 "status": "success",
                 "message": "OTP sent! Please check your email."
@@ -834,6 +841,7 @@ def api_register():
     except Exception as e:
         logging.error(f"Registration exception: {e}")
         return jsonify({"status": "error", "message": "An internal server error occurred"}), 500
+
 
 @app.route("/api/verify_reg_otp", methods=["POST"])
 @limiter.limit("10 per minute")
@@ -848,17 +856,15 @@ def verify_reg_otp():
         return jsonify({"status": "error", "message": "All fields and OTP are required"}), 400
 
     try:
-        # ✨ HTTPS FIREWALL BYPASS ✨
         url_verify = f"{os.getenv('SUPABASE_URL')}/rest/v1/verify_email"
         url_users = f"{os.getenv('SUPABASE_URL')}/rest/v1/users"
-        
+
         headers = {
             "apikey": os.getenv('SUPABASE_SERVICE_KEY'),
             "Authorization": f"Bearer {os.getenv('SUPABASE_SERVICE_KEY')}",
             "Content-Type": "application/json"
         }
 
-        # 1. Fetch OTP from verify_email table
         params = {"email": f"eq.{email}", "select": "*"}
         res = requests.get(url_verify, headers=headers, params=params)
 
@@ -873,21 +879,17 @@ def verify_reg_otp():
         db_code = row.get("verification_code")
         created_at_str = row.get("created_at")
 
-        # 2. Check if code matches
         if not db_code or db_code != otp_code:
             return jsonify({"status": "error", "message": "Invalid code."}), 400
 
-        # 3. Check 5-minute expiration
         if created_at_str:
-            clean_time_str = created_at_str[:19] # Ignore trailing milliseconds
+            clean_time_str = created_at_str[:19]
             created_time = datetime.fromisoformat(clean_time_str).replace(tzinfo=timezone.utc)
-            
+
             if datetime.now(timezone.utc) > created_time + timedelta(minutes=5):
-                # Delete expired OTP
                 requests.delete(url_verify, headers=headers, params={"email": f"eq.{email}"})
                 return jsonify({"status": "error", "message": "OTP expired. Please register again."}), 400
 
-        # 4. OTP is valid! Hash password and insert into users table
         hashed_password = hash_password(password)
         user_uuid = str(uuid.uuid4())
 
@@ -898,17 +900,15 @@ def verify_reg_otp():
             "password": hashed_password
         }
 
-        # Use minimal return to save bandwidth
         headers["Prefer"] = "return=minimal"
         insert_res = requests.post(url_users, headers=headers, json=user_payload)
 
         if insert_res.status_code in (200, 201):
-            # 5. Cleanup: Delete the used OTP from verify_email table
             requests.delete(url_verify, headers=headers, params={"email": f"eq.{email}"})
-            
+
             logging.info(f"Account verified and created. UUID: {user_uuid}")
             return jsonify({"status": "success", "message": "Account verified! You can now log in."}), 201
-            
+
         elif insert_res.status_code == 409 or "duplicate key" in insert_res.text.lower():
             return jsonify({"status": "error", "message": "Username already taken."}), 409
         else:
@@ -918,45 +918,41 @@ def verify_reg_otp():
         logging.error(f"Verify Reg OTP error: {e}")
         return jsonify({"status": "error", "message": "An internal server error occurred"}), 500
 
+
 def parse_supabase_ts(ts_str):
     """Permanently fixes the 'Invalid isoformat string' error by padding microseconds."""
     if not ts_str: return None
     try:
-        # 1. Standardize the offset
         clean_ts = ts_str.replace('Z', '+00:00')
-        
-        # 2. Fix the microsecond length if a decimal exists
+
         if '.' in clean_ts:
             base, offset = clean_ts.split('+') if '+' in clean_ts else (clean_ts, "")
             time_part, micro_part = base.split('.')
-            # Pad the microsecond part to exactly 6 digits
             micro_part = micro_part.ljust(6, '0')[:6]
             clean_ts = f"{time_part}.{micro_part}+{offset}" if offset else f"{time_part}.{micro_part}"
-            
+
         return datetime.fromisoformat(clean_ts)
     except Exception as e:
         logging.error(f"Timestamp parsing failed for {ts_str}: {e}")
-        return datetime.now(timezone.utc) # Fallback to prevent 500 errors
+        return datetime.now(timezone.utc)
 
 
 @app.route('/api/conversations/<string:user_id>', methods=['GET'])
 @jwt_required()
 def get_conversations(user_id):
-    # Security Check
     if str(user_id) != get_jwt_identity():
         return jsonify({"status": "error", "message": "Unauthorized action"}), 403
 
     try:
         supabase_url = os.getenv('SUPABASE_URL')
         supabase_key = os.getenv('SUPABASE_SERVICE_KEY')
-        
+
         headers = {
             "apikey": supabase_key,
             "Authorization": f"Bearer {supabase_key}",
             "Content-Type": "application/json"
         }
 
-        # ── 1. Fetch conversations from Supabase RPC ────────────────────────
         rpc_url = f"{supabase_url}/rest/v1/rpc/get_user_conversations"
         response = requests.post(rpc_url, headers=headers, json={"p_user_id": user_id})
 
@@ -967,14 +963,6 @@ def get_conversations(user_id):
         conversations = response.json()
         current_user_premium = bool(is_premium_user(None, user_id))
 
-        # ── 1.5. Find conversations that exist ONLY via payments ────────────
-        # The RPC above only returns users with at least one row in
-        # `messages`. If two users only ever exchanged a payment (or all
-        # their messages were wiped/expired) they won't be in `conversations`
-        # yet. We find those payment-only partners here and append synthetic
-        # rows so they show up in the list too. Step 3 below already knows
-        # how to turn a payment into a preview line, so we let it handle
-        # these new rows the same way it handles existing ones.
         try:
             existing_ids = {str(c.get('id')) for c in conversations if c.get('id')}
 
@@ -1040,36 +1028,33 @@ def get_conversations(user_id):
         except Exception as missing_conv_err:
             logging.warning(f"Payment-only conversation lookup failed: {missing_conv_err}")
 
-        # ── 2. Decrypt + format basic conversation data ─────────────────────
         for conv in conversations:
             conv['is_other_typing'] = bool(conv.get('is_other_typing', False))
             conv['is_read'] = bool(conv.get('is_read', False))
             conv['is_premium'] = bool(conv.get('is_premium', False))
-            
+
             if not current_user_premium:
                 conv['other_typing_text'] = None
-                
+
             if conv.get('message_content') and fernet:
                 try:
                     conv['message_content'] = fernet.decrypt(
                         conv['message_content'].encode()
                     ).decode()
                 except Exception:
-                    pass  # Ignore decryption errors (fallback to raw text if needed)
+                    pass
 
-        # ── 3. Pull latest payment per conversation and patch if more recent 
         try:
-            # We don't need Content-Type for GET requests
             pay_headers = {
                 "apikey": supabase_key,
                 "Authorization": f"Bearer {supabase_key}",
             }
-            
+
             for conv in conversations:
                 other_id = conv.get('id')
                 if not other_id:
                     continue
-                    
+
                 try:
                     pay_res = requests.get(
                         f"{supabase_url}/rest/v1/payments",
@@ -1082,42 +1067,38 @@ def get_conversations(user_id):
                             "limit": "1",
                         }
                     )
-                    
+
                     if pay_res.status_code == 200 and pay_res.json():
                         payment = pay_res.json()[0]
                         pay_time = parse_supabase_ts(payment['created_at'])
-                        
+
                         last_msg_time = conv.get('last_msg_time')
                         msg_time = parse_supabase_ts(last_msg_time) if last_msg_time else None
 
-                        # If payment is newer than the last text message, overwrite preview
                         if msg_time is None or pay_time >= msg_time:
                             is_me = str(payment['payer_id']) == str(user_id)
                             amount = payment['amount']
-                            
+
                             conv['message_content'] = (
                                 f"You Sent ₦{amount}" if is_me
                                 else f"You Received • ₦{amount}"
                             )
-                            # Pre-format time for Flutter display
                             conv['last_msg_time'] = pay_time.strftime('%H:%M')
                             conv['_sort_ts'] = pay_time
                         else:
                             conv['_sort_ts'] = msg_time
-                            
+
                 except Exception as conv_pay_err:
                     logging.warning(f"Payment patch failed for conv {other_id}: {conv_pay_err}")
-                    
+
         except Exception as pay_err:
             logging.warning(f"Payment preview block failed: {pay_err}")
 
-        # ── 4. Format last_msg_time for convs NOT patched by payment ────────
         for conv in conversations:
             raw_time = conv.get('last_msg_time')
             if raw_time:
-                # If it's already HH:MM (patched by block 3), skip parsing!
                 if isinstance(raw_time, str) and len(raw_time) <= 5 and ':' in raw_time:
-                    continue 
+                    continue
 
                 try:
                     dt = parse_supabase_ts(raw_time)
@@ -1125,7 +1106,7 @@ def get_conversations(user_id):
                     conv['last_msg_time'] = dt.strftime('%H:%M')
                 except Exception as parse_err:
                     logging.warning(f"Failed to parse time {raw_time}: {parse_err}")
-                    pass  # Leave as is if parsing fails
+                    pass
             else:
                 conv.setdefault('_sort_ts', None)
         conversations.sort(
@@ -1135,7 +1116,6 @@ def get_conversations(user_id):
         for conv in conversations:
             conv.pop('_sort_ts', None)
 
-        # ── 5. Return Final Payload ─────────────────────────────────────────
         return jsonify({
             "status": "success",
             "conversations": conversations,
@@ -1146,6 +1126,7 @@ def get_conversations(user_id):
         logging.error(f"Get conversations error: {e}")
         return jsonify({"status": "error", "message": "An internal server error occurred"}), 500
 
+
 @app.route('/api/get-upload-url', methods=['POST'])
 @limiter.limit("60 per hour", key_func=_user_key)
 @jwt_required()
@@ -1155,13 +1136,11 @@ def get_upload_url():
     mime_type = str(data.get('mime_type') or '')
     me        = get_jwt_identity()
 
-    # Only the exact names the app really uses, with the matching type.
     m = _UPLOAD_NAME_RE.fullmatch(filename)
     if not m or _UPLOAD_MIME.get(m.group(2)) != mime_type:
         return jsonify({'success': False, 'message': 'Invalid file'}), 400
     alert_key = m.group(1)
 
-    # The alert must already exist, be MINE, and not have its video attached yet.
     try:
         res = _sb.get(_alert_sb('messages'), headers=_supabase_headers(), timeout=_SB_TIMEOUT,
                       params={'sender_id': f'eq.{me}', 'alert_key': f'eq.{alert_key}',
@@ -1172,7 +1151,6 @@ def get_upload_url():
         logging.error(f"get_upload_url lookup error: {e}")
         return jsonify({'success': False, 'message': 'Try again shortly'}), 503
     if not rows:
-        # e.g. the phone was offline when the alert fired. The app keeps the job and retries.
         return jsonify({'success': False, 'message': 'Alert not found yet'}), 404
     if any(r.get('media_content') for r in rows):
         return jsonify({'success': False, 'message': 'Already attached'}), 409
@@ -1187,7 +1165,7 @@ def get_upload_url():
                 'Key': storage_path,
                 'ContentType': mime_type,
             },
-            ExpiresIn=300,                      # was 900; the app starts the upload right away
+            ExpiresIn=300,
         )
         public_url = f"{os.getenv('R2_PUBLIC_URL_BASE')}/{storage_path}"
         return jsonify({
@@ -1210,7 +1188,6 @@ def get_private_messages(user_id, other_id):
     mark_read = request.args.get('mark_read', 'true').lower() == 'true'
 
     try:
-        # ✨ HTTPS FIREWALL BYPASS: Call the Mega-Function ✨
         url = f"{os.getenv('SUPABASE_URL')}/rest/v1/rpc/get_private_chat_data"
         headers = {
             "apikey": os.getenv('SUPABASE_SERVICE_KEY'),
@@ -1233,12 +1210,9 @@ def get_private_messages(user_id, other_id):
         data = response.json()
         messages = data.get('messages', [])
 
-        # Decrypt messages using your Fernet key locally in Python
         for msg in messages:
-            # Format timestamp to match what Flutter expects
             if msg.get('sent_at'):
                 try:
-                    # Parse standard Postgres ISO timestamp and strip for Flutter
                     dt = parse_supabase_ts(msg['sent_at'])
                     msg['sent_at'] = dt.strftime('%Y-%m-%d %H:%M:%S')
                 except Exception:
@@ -1248,19 +1222,14 @@ def get_private_messages(user_id, other_id):
                 try:
                     msg['message_content'] = fernet.decrypt(msg['message_content'].encode()).decode()
                 except:
-                    pass  # Old unencrypted message or invalid
+                    pass
 
-            # Decrypt replied_to_text
             if msg.get('replied_to_text') and fernet:
                 try:
                     msg['replied_to_text'] = fernet.decrypt(msg['replied_to_text'].encode()).decode()
                 except:
                     pass
 
-        # ---- Pull payment history between these two users from `payments` ----
-        # Plain REST query against the payments table (same pattern as
-        # initiate_payout / check_payment elsewhere in this file).
-        # No RPC editing needed — payments is a normal Supabase table.
         try:
             pay_headers = {
                 "apikey": os.getenv('SUPABASE_SERVICE_KEY'),
@@ -1292,7 +1261,7 @@ def get_private_messages(user_id, other_id):
                         "amount": p['amount'],
                         "status": p['status'],
                         "is_accepted": p.get('is_accepted', False),
-                        "concluded": p.get('concluded', False), 
+                        "concluded": p.get('concluded', False),
                         "sent_at": sent_at,
                         "is_read": True,
                     })
@@ -1301,10 +1270,8 @@ def get_private_messages(user_id, other_id):
         except Exception as pay_err:
             logging.error(f"Payment history merge error: {pay_err}")
 
-        # Re-sort everything chronologically now that payments are mixed in
         messages.sort(key=lambda m: m.get('sent_at') or '')
 
-        # Return the perfectly formatted payload to Flutter
         return jsonify({
             "status": "success",
             "messages": messages,
@@ -1317,6 +1284,7 @@ def get_private_messages(user_id, other_id):
         logging.error(f"Get messages error: {e}")
         return jsonify({"status": "error", "message": "An internal server error occurred"}), 500
 
+
 @app.route("/api/send_message", methods=["POST"])
 @jwt_required()
 def api_send_message():
@@ -1325,7 +1293,6 @@ def api_send_message():
     sender_id = data.get("sender_id")
     receiver_id = data.get("receiver_id")
     message_content = str(data.get("message") or data.get("message_content", "")).strip()
-    # Accept the old key too, so older app builds keep working.
     reply_to_msg_id = data.get("reply_to_msg_id") or data.get("replied_to_id")
     media_content = data.get("media_content") or data.get("media_url")
 
@@ -1348,7 +1315,6 @@ def api_send_message():
         encrypted_content = fernet.encrypt(message_content.encode()).decode()
 
     try:
-        # ---- Insert message via RPC ----
         url = f"{os.getenv('SUPABASE_URL')}/rest/v1/rpc/send_message_and_get_meta"
         headers = {
             "apikey": os.getenv('SUPABASE_SERVICE_KEY'),
@@ -1372,12 +1338,10 @@ def api_send_message():
         is_stealth = db_data.get('is_stealth', False)
         sender_name = db_data.get('sender_name', 'Someone')
         target_token = db_data.get('fcm_token')
-        message_id = db_data.get('message_id')  # <-- now comes straight from the RPC, no extra query
+        message_id = db_data.get('message_id')
 
-        # ---- Sender profile pic (cached; warmed when the socket connects) ----
         sender_pic_url = _get_profile_pic(sender_id)
 
-        # ---- WebSocket delivery ----
         receiver_id_str = str(receiver_id)
         if receiver_id_str in active_users:
             try:
@@ -1402,7 +1366,6 @@ def api_send_message():
             except Exception as e:
                 logging.error(f"WebSocket delivery failed: {e}")
 
-        # ---- Push notification (backgrounded — does NOT block the response) ----
         if target_token:
             def _send_push():
                 try:
@@ -1452,19 +1415,18 @@ def api_send_message():
         logging.error(f"Send message error: {e}")
         return jsonify({"status": "error", "message": "An internal server error occurred"}), 500
 
+
 @app.route("/api/request-password-reset", methods=["POST"])
 @limiter.limit("4 per hour")
 def request_password_reset():
     data = request.get_json(silent=True) or {}
-    email = data.get("email", "").strip().lower()  # Always normalize emails!
+    email = data.get("email", "").strip().lower()
 
     if not email:
         return jsonify({"status": "error", "message": "Email is required"}), 400
 
     try:
-        # ✨ HTTPS FIREWALL BYPASS ✨
         url_users = f"{os.getenv('SUPABASE_URL')}/rest/v1/users"
-        # Removed url_resets completely!
 
         headers = {
             "apikey": os.getenv('SUPABASE_SERVICE_KEY'),
@@ -1472,7 +1434,6 @@ def request_password_reset():
             "Content-Type": "application/json"
         }
 
-        # 1. Fetch user by email to ensure they exist AND grab their rate limit stats
         user_res = requests.get(url_users, headers=headers, params={
             "email": f"eq.{email}",
             "select": "id, reset_count, reset_window_start"
@@ -1490,15 +1451,12 @@ def request_password_reset():
 
         now = datetime.now(timezone.utc)
         window_start_str = user_data.get("reset_window_start")
-        reset_count = user_data.get("reset_count") or 0  # Default to 0 if None
+        reset_count = user_data.get("reset_count") or 0
 
-        # 2. Rate Limit Logic (Max 3 per hour)
         if window_start_str:
-            # ✨ THE FIX: Strip off the fractional seconds AND the 'Z' so Python doesn't crash!
             clean_window_str = str(window_start_str).split('.')[0].replace("Z", "")
             window_time = datetime.fromisoformat(clean_window_str)
 
-            # Ensure window_time is timezone-aware
             if window_time.tzinfo is None:
                 window_time = window_time.replace(tzinfo=timezone.utc)
 
@@ -1506,21 +1464,17 @@ def request_password_reset():
                 if reset_count >= 3:
                     return jsonify({"status": "error", "message": "Too many requests. Try again later."}), 429
                 new_count = reset_count + 1
-                new_window = window_start_str # Keep the existing window string
+                new_window = window_start_str
             else:
-                # Window expired (>1 hour ago), reset the counter
                 new_count = 1
                 new_window = now.isoformat()
         else:
-            # First time ever requesting a reset
             new_count = 1
             new_window = now.isoformat()
 
-        # 3. Generate reset code and set expiry (10 minutes)
-        reset_code = generate_reset_code()  # Keep your existing generator
+        reset_code = generate_reset_code()
         expiry_time = (now + timedelta(minutes=10)).isoformat()
 
-        # 4. UPDATE the user's row with the new code AND the new rate limit stats
         patch_payload = {
             "reset_code": reset_code,
             "reset_code_expires": expiry_time,
@@ -1533,7 +1487,6 @@ def request_password_reset():
             logging.error(f"Supabase PATCH user error: {update_res.text}")
             return jsonify({"status": "error", "message": "Failed to update reset code"}), 500
 
-        # 5. Actually send the email!
         send_reset_email(email, reset_code)
 
         return jsonify({"status": "success", "message": f"A reset code has been sent to {email}"}), 200
@@ -1542,19 +1495,19 @@ def request_password_reset():
         logging.error(f"Request password reset error: {e}")
         return jsonify({"status": "error", "message": "An internal server error occurred"}), 500
 
+
 @app.route("/api/verify-reset-otp", methods=["POST"])
 @limiter.limit("30 per hour")
 @limiter.limit("5 per 10 minutes;15 per hour", key_func=_email_key)
 def verify_reset_otp():
     data = request.get_json(silent=True) or {}
-    email = data.get("email", "").strip().lower() # Normalize for safety
+    email = data.get("email", "").strip().lower()
     otp_code = data.get("otp_code", "").strip()
 
     if not email or not otp_code:
         return jsonify({"error": "Email and OTP are required"}), 400
 
     try:
-        # ✨ HTTPS FIREWALL BYPASS ✨
         url_users = f"{os.getenv('SUPABASE_URL')}/rest/v1/users"
         headers = {
             "apikey": os.getenv('SUPABASE_SERVICE_KEY'),
@@ -1562,7 +1515,6 @@ def verify_reset_otp():
             "Content-Type": "application/json"
         }
 
-        # 1. Fetch user's reset code and expiry
         params = {
             "email": f"eq.{email}",
             "select": "reset_code,reset_code_expires"
@@ -1581,53 +1533,46 @@ def verify_reset_otp():
         db_reset_code = row.get("reset_code")
         db_reset_code_expires = row.get("reset_code_expires")
 
-        # 2. Check if OTP matches
         if not db_reset_code or db_reset_code != otp_code:
             return jsonify({"error": "Invalid code"}), 400
 
         if db_reset_code_expires:
-            # ✨ THE FIX: Slice the first 19 chars (YYYY-MM-DDTHH:MM:SS) to ignore crashing milliseconds
             base_time_str = db_reset_code_expires[:19]
             expiry_time = datetime.fromisoformat(base_time_str)
 
-            # Force it to be UTC-aware
             if expiry_time.tzinfo is None:
                 expiry_time = expiry_time.replace(tzinfo=timezone.utc)
 
-            # If expired, wipe it from the database (PATCH) and return the error
             if datetime.now(timezone.utc) > expiry_time:
                 patch_payload = {
                     "reset_code": None,
                     "reset_code_expires": None
                 }
-                # Fire the HTTPS update quietly
                 requests.patch(url_users, headers=headers, params=params, json=patch_payload)
                 return jsonify({"error": "Code expired"}), 400
         else:
              return jsonify({"error": "Invalid code"}), 400
 
-        # 4. Success!
         return jsonify({"message": "OTP verified successfully"}), 200
 
     except Exception as e:
         logging.error(f"Verify OTP error: {e}")
         return jsonify({"status": "error", "message": "An internal server error occurred"}), 500
 
+
 @app.route("/api/reset-password", methods=["POST"])
 @limiter.limit("30 per hour")
 @limiter.limit("5 per 10 minutes;15 per hour", key_func=_email_key)
 def reset_password():
     data = request.get_json(silent=True) or {}
-    email = data.get("email", "").strip().lower() # Normalized for safety
+    email = data.get("email", "").strip().lower()
     otp_code = data.get("otp_code", "").strip()
     new_password = data.get("new_password", "").strip()
 
-    # Password length validation
     if len(new_password) < 8 or len(new_password) > 128:
         return jsonify({"error": "Password must be 8-128 characters"}), 400
 
     try:
-        # ✨ HTTPS FIREWALL BYPASS ✨
         url_users = f"{os.getenv('SUPABASE_URL')}/rest/v1/users"
         headers = {
             "apikey": os.getenv('SUPABASE_SERVICE_KEY'),
@@ -1635,7 +1580,6 @@ def reset_password():
             "Content-Type": "application/json"
         }
 
-        # 1. Fetch user's reset code and expiry
         params = {
             "email": f"eq.{email}",
             "select": "reset_code,reset_code_expires"
@@ -1654,29 +1598,23 @@ def reset_password():
         db_reset_code = row.get("reset_code")
         db_reset_code_expires = row.get("reset_code_expires")
 
-        # 2. Validate OTP Match
         if not db_reset_code or db_reset_code != otp_code:
             return jsonify({"error": "Invalid email or OTP"}), 400
 
         if db_reset_code_expires:
-            # ✨ THE FIX: Slice the first 19 chars (YYYY-MM-DDTHH:MM:SS) to ignore crashing milliseconds
             base_time_str = db_reset_code_expires[:19]
             expiry_time = datetime.fromisoformat(base_time_str)
 
-            # Force it to be UTC-aware
             if expiry_time.tzinfo is None:
                 expiry_time = expiry_time.replace(tzinfo=timezone.utc)
 
-            # Compare using UTC timezone to match the server strictly
             if datetime.now(timezone.utc) > expiry_time:
                 return jsonify({"error": "OTP expired"}), 400
         else:
             return jsonify({"error": "No OTP request found"}), 400
 
-        # 4. Hash the new password
         hashed_password = hash_password(new_password)
 
-        # 5. Update user's password and wipe the reset fields
         patch_payload = {
             "password": hashed_password,
             "reset_code": None,
@@ -1695,6 +1633,7 @@ def reset_password():
         logging.error(f"Reset password error: {e}")
         return jsonify({"status": "error", "message": "An internal server error occurred"}), 500
 
+
 @app.route('/api/verify-user', methods=['POST'])
 @limiter.limit("30 per minute")
 def verify_user():
@@ -1709,14 +1648,12 @@ def verify_user():
         return jsonify({"status": "error", "message": "Missing user_id or username"}), 400
 
     try:
-        # ✨ HTTPS FIREWALL BYPASS ✨
         url = f"{os.getenv('SUPABASE_URL')}/rest/v1/users"
         headers = {
             "apikey": os.getenv('SUPABASE_SERVICE_KEY'),
             "Authorization": f"Bearer {os.getenv('SUPABASE_SERVICE_KEY')}"
         }
 
-        # This is the HTTPS equivalent of "SELECT id FROM users WHERE id = %s AND username = %s"
         params = {
             "id": f"eq.{user_id}",
             "username": f"eq.{username}",
@@ -1727,7 +1664,6 @@ def verify_user():
 
         if response.status_code == 200:
             user_data = response.json()
-            # If the list has data, the user exists!
             if user_data and len(user_data) > 0:
                 return jsonify({"status": "valid"}), 200
             else:
@@ -1740,26 +1676,23 @@ def verify_user():
         logging.error(f"Verify user error: {e}")
         return jsonify({"status": "error", "message": "An internal server error occurred"}), 500
 
+
 @app.route("/api/search_user", methods=["POST"])
 @jwt_required()
 def search_user():
     data = request.get_json(silent=True) or {}
-    # 1. Clean the input
     username_query = str(data.get("username", "")).strip()
 
     if not username_query:
         return jsonify({"status": "success", "users": []}), 200
 
     try:
-        # ✨ HTTPS FIREWALL BYPASS ✨
         url = f"{os.getenv('SUPABASE_URL')}/rest/v1/users"
         headers = {
             "apikey": os.getenv('SUPABASE_SERVICE_KEY'),
             "Authorization": f"Bearer {os.getenv('SUPABASE_SERVICE_KEY')}"
         }
 
-        # 2. Use Supabase 'ilike' (case-insensitive) filter
-        # The syntax 'username_query*' acts as the wildcard (LIKE username%)
         params = {
             "username": f"ilike.{username_query}*",
             "select": "id,username,email,is_premium",
@@ -1775,7 +1708,6 @@ def search_user():
 
         rows = response.json()
 
-        # 3. Format the results for Flutter
         results = [
             {
                 "id": r.get("id"),
@@ -1791,20 +1723,18 @@ def search_user():
         logging.error(f"Search user error: {e}")
         return jsonify({"status": "error", "message": "An internal server error occurred"}), 500
 
+
 @app.route("/api/update_profile_pic", methods=["POST", "OPTIONS"])
 @jwt_required()
 def api_update_profile_pic():
-    # 1. Handle Pre-flight for Flutter Web
     if request.method == "OPTIONS":
         return jsonify({"status": "ok"}), 200
 
     data = request.get_json(silent=True) or {}
 
-    # Cast to string because your DB schema uses varchar(36)
     user_id = str(data.get("user_id", ""))
     profile_pic_url = data.get("profile_pic_url")
 
-    # 2. Security Check: Force both sides to string to avoid type mismatch
     jwt_id = str(get_jwt_identity())
 
     if user_id != jwt_id:
@@ -1814,18 +1744,16 @@ def api_update_profile_pic():
     if not user_id or user_id == "None":
         return jsonify({"status": "error", "message": "Missing valid user ID"}), 400
 
-    # Handle removal of pic
     if profile_pic_url is None:
         profile_pic_url = ""
 
     try:
-        # ✨ HTTPS FIREWALL BYPASS ✨
         url = f"{os.getenv('SUPABASE_URL')}/rest/v1/users"
         headers = {
             "apikey": os.getenv('SUPABASE_SERVICE_KEY'),
             "Authorization": f"Bearer {os.getenv('SUPABASE_SERVICE_KEY')}",
             "Content-Type": "application/json",
-            "Prefer": "return=representation"  # Asks Supabase to return the updated row
+            "Prefer": "return=representation"
         }
 
         params = {
@@ -1842,7 +1770,6 @@ def api_update_profile_pic():
             logging.error(f"Supabase update profile pic error: {response.text}")
             return jsonify({"status": "error", "message": "Internal server error"}), 500
 
-        # Check if any row was actually changed (mimicking cursor.rowcount == 0)
         if response.status_code == 200 and len(response.json()) == 0:
             return jsonify({"status": "error", "message": "User not found in database"}), 404
 
@@ -1856,6 +1783,7 @@ def api_update_profile_pic():
         logging.error(f"Update profile pic error: {e}")
         return jsonify({"status": "error", "message": "Internal server error"}), 500
 
+
 def _alert_sb(path):
     return f"{os.getenv('SUPABASE_URL')}/rest/v1/{path}"
 
@@ -1867,6 +1795,7 @@ def _alert_valid_uuid(value):
         return str(uuid.UUID(s)) == s
     except (ValueError, AttributeError, TypeError):
         return False
+
 
 def _alert_contact_ids(user_id):
     """Everyone with an ACCEPTED mutual_contacts row to this user, either direction."""
@@ -1886,25 +1815,6 @@ def _alert_contact_ids(user_id):
     for row in res.json():
         ids.add(row['accepter'] if row['sender'] == user_id else row['sender'])
     return list(ids)
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-#  SAFELENS CIRCLE (trusted contacts)
-#
-#  Uses the mutual_contacts table (status: false = pending, true = accepted).
-#
-#    GET  /api/circle/search?q=   find users by username
-#    POST /api/circle/request     send a request (or auto-accept)
-#    GET  /api/circle             my circle + incoming + outgoing
-#    POST /api/circle/respond     accept / decline a request
-#    POST /api/circle/remove      remove a contact / cancel a request
-#
-#  Alerts are stored in the messages table (one row per contact) and are
-#  added separately.
-# ═══════════════════════════════════════════════════════════════════════════
-
-
-_CIRCLE_MAX_PENDING = 30
 
 
 def _circle_bad(msg, code=400, **extra):
@@ -2012,8 +1922,6 @@ def _circle_push(user_id, title, body, data):
     socketio.start_background_task(run)
 
 
-# ───────────────────────────── CIRCLE ─────────────────────────────
-
 @app.route('/api/circle/search', methods=['GET'])
 @limiter.limit("40 per minute")
 @jwt_required()
@@ -2067,6 +1975,7 @@ def circle_search():
         logging.error(f"circle_search error: {e}")
         return _circle_bad("Server error.", 500)
 
+
 @app.route('/api/circle/request', methods=['POST'])
 @limiter.limit("20 per hour")
 @jwt_required()
@@ -2095,10 +2004,9 @@ def circle_request():
             if existing['sender'] == me:
                 return _circle_ok(relation='pending_sent', link_id=existing['id'],
                                   message="Request already sent.")
-            full = circle_full_error(me)  # PLAN LIMIT
+            full = circle_full_error(me)
             if full:
                 return full
-            # They already asked you, so both want it: accept.
             requests.patch(
                 _alert_sb('mutual_contacts'), headers=_supabase_headers(),
                 params={'id': f"eq.{existing['id']}", 'status': 'eq.false'},
@@ -2110,7 +2018,7 @@ def circle_request():
                          {'type': 'circle_accepted', 'user_id': me})
             return _circle_ok(relation='accepted', link_id=existing['id'])
 
-        full = circle_full_error(me)  # PLAN LIMIT
+        full = circle_full_error(me)
         if full:
             return full
         cnt = requests.get(
@@ -2132,7 +2040,7 @@ def circle_request():
             json={'sender': me, 'accepter': target, 'status': False},
             timeout=_SB_TIMEOUT,
         )
-        if ins.status_code == 409:  # both sides added each other at the same moment
+        if ins.status_code == 409:
             again = _circle_pair_row(me, target)
             if again:
                 return _circle_ok(relation='pending_sent', link_id=again['id'])
@@ -2148,6 +2056,7 @@ def circle_request():
     except Exception as e:
         logging.error(f"circle_request error: {e}")
         return _circle_bad("Server error.", 500)
+
 
 @app.route('/api/circle', methods=['GET'])
 @jwt_required()
@@ -2185,6 +2094,7 @@ def circle_list():
         logging.error(f"circle_list error: {e}")
         return _circle_bad("Server error.", 500)
 
+
 @app.route('/api/circle/respond', methods=['POST'])
 @limiter.limit("60 per hour")
 @jwt_required()
@@ -2203,7 +2113,7 @@ def circle_respond():
             return _circle_bad("Nothing to respond to.", 403)
 
         if accept:
-            full = circle_full_error(me)  # PLAN LIMIT
+            full = circle_full_error(me)
             if full:
                 return full
             requests.patch(
@@ -2228,6 +2138,7 @@ def circle_respond():
         logging.error(f"circle_respond error: {e}")
         return _circle_bad("Server error.", 500)
 
+
 @app.route('/api/circle/remove', methods=['POST'])
 @limiter.limit("60 per hour")
 @jwt_required()
@@ -2240,7 +2151,6 @@ def circle_remove():
         row = _circle_link_by_id(link_id)
         if not row or me not in (row['sender'], row['accepter']):
             return _circle_bad("Not found.", 404)
-        # Silent on purpose: removing someone sends no notification.
         requests.delete(
             _alert_sb('mutual_contacts'), headers=_supabase_headers(),
             params={'id': f'eq.{link_id}'}, timeout=_SB_TIMEOUT,
@@ -2249,41 +2159,6 @@ def circle_remove():
     except Exception as e:
         logging.error(f"circle_remove error: {e}")
         return _circle_bad("Server error.", 500)
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-#  SAFELENS ALERTS  -  stored in the `messages` table
-#
-#  Paste at the BOTTOM of routes.py (below the circle routes).
-#  No new imports and no new environment variables.
-#  Run messages_alert_columns.sql first.
-#
-#  Uses what routes.py already has: fernet, _sb, r2, _supabase_headers,
-#  _SB_TIMEOUT, socketio, eventlet, messaging, R2_BUCKET_NAME and
-#  R2_PUBLIC_URL_BASE, plus the circle helpers (_alert_sb, _alert_valid_uuid,
-#  _alert_contact_ids, _alert_parse_ts, _circle_ok, _circle_bad,
-#  _circle_usernames).
-#
-#  How it works
-#    - The phone sends an alert with its own fix (or none).
-#    - If it has no fix, the server falls back to the last location saved on
-#      the user's row (the 2-minute checks).
-#    - One messages row per accepted contact, all sharing an alert_key.
-#      latitude / longitude are real columns; the rest (address, accuracy,
-#      trigger...) is a small JSON inside message_content, encrypted with
-#      your Fernet key like every other message.
-#    - The video uploads AFTERWARDS through your existing /api/get-upload-url,
-#      then /api/alert/attach-media writes its link into media_content.
-#
-#  Routes
-#    POST /api/alert               fire an alert (finger lifted)
-#    POST /api/alert/attach-media  link an uploaded clip to an alert
-#    GET  /api/alerts/sent         alerts I sent
-#    GET  /api/alerts/received     alerts sent to me, clustered
-#    POST /api/alerts/read         mark alerts as read
-# ═══════════════════════════════════════════════════════════════════════════
-
-_ALERT_MAX_VIDEO_BYTES = 150 * 1024 * 1024
 
 
 def _alert_encode(body):
@@ -2353,17 +2228,10 @@ def _alert_push_all(sender_id, rows, lat, lng):
             if not token:
                 continue
             try:
-                # ANDROID gets a DATA-ONLY message (no `notification` block).
-                # That is what lets the Flutter background handler draw the
-                # sticky, vibrating notification itself, even when the app is
-                # closed. With a `notification` block Android would draw its
-                # own plain one and our code would never run.
-                # iOS cannot run code for data-only pushes reliably, so it
-                # keeps a normal visible alert through the apns section.
                 messaging.send(messaging.Message(
                     android=messaging.AndroidConfig(
                         priority='high',
-                        ttl=3600,  # an hour-old emergency push is worse than none
+                        ttl=3600,
                     ),
                     apns=messaging.APNSConfig(
                         headers={'apns-priority': '10'},
@@ -2384,7 +2252,7 @@ def _alert_push_all(sender_id, rows, lat, lng):
                     token=token,
                 ))
             except messaging.UnregisteredError:
-                try:  # dead token: clear it
+                try:
                     requests.patch(
                         _alert_sb('users'), headers=_supabase_headers(),
                         params={'id': f'eq.{cid}'}, json={'fcm_token': None},
@@ -2396,6 +2264,7 @@ def _alert_push_all(sender_id, rows, lat, lng):
                 logging.error(f"alert push to {cid} failed: {e}")
     except Exception as e:
         logging.error(f"alert push crashed: {e}")
+
 
 @app.route('/api/alert', methods=['POST'])
 @limiter.limit("30 per hour")
@@ -2442,7 +2311,7 @@ def fire_alert():
     source = 'phone'
 
     try:
-        limit = alert_limit_error(me, alert_key)  # PLAN LIMIT
+        limit = alert_limit_error(me, alert_key)
         if limit:
             return limit
 
@@ -2450,7 +2319,6 @@ def fire_alert():
         if not contacts:
             return _circle_ok(alert_key=alert_key, contacts=0)
 
-        # No fix from the phone? Fall back to the last location saved on the user's row.
         if lat is None:
             u = requests.get(
                 _alert_sb('users'), headers=_supabase_headers(),
@@ -2498,12 +2366,13 @@ def fire_alert():
             return bad("Could not save alert", 500)
 
         inserted = res.json()
-        if inserted:  # a repeat of an alert we already stored inserts nothing: no second push
+        if inserted:
             socketio.start_background_task(_alert_push_all, me, inserted, lat, lng)
         return _circle_ok(alert_key=alert_key, contacts=len(contacts), source=source)
     except Exception as e:
         logging.error(f"fire_alert error: {e}")
         return bad("Server error", 500)
+
 
 @app.route('/api/alert/attach-media', methods=['POST'])
 @limiter.limit("30 per hour", key_func=_user_key)
@@ -2516,8 +2385,6 @@ def alert_attach_media():
     if not _alert_valid_uuid(alert_key):
         return _circle_bad("Invalid alert id")
 
-    # The link must be exactly what /api/get-upload-url hands out for THIS user
-    # and THIS alert. Nothing else can be attached.
     base = (os.getenv('R2_PUBLIC_URL_BASE') or '').rstrip('/')
     prefix = f"{base}/posts/{me}/alert-{alert_key}."
     if not base or not media_url.startswith(prefix) or media_url[len(prefix):] not in ('mp4', 'mov'):
@@ -2534,13 +2401,9 @@ def alert_attach_media():
             logging.warning(f"could not delete {k}: {e}")
 
     def reject(reason):
-        # Remove the rejected upload (and its thumbnail) so nothing piles up.
         drop(key)
         drop(thumb_key)
         logging.warning(f"attach-media rejected for {me}: {reason}")
-        # success=True on purpose: the app only discards a queued upload on
-        # success, and a permanent rejection must not be retried (and the file
-        # re-uploaded) forever. attached=False tells the truth to anyone reading.
         return _circle_ok(attached=False, reason=reason)
 
     try:
@@ -2550,7 +2413,6 @@ def alert_attach_media():
             return _circle_bad("Upload not found. Please try again.")
         size = int(head.get('ContentLength', 0))
 
-        # Plan lookup failed: do NOT delete anything. The app keeps the job and retries.
         st = premium_status(me)
         if st is None:
             return _circle_bad("Please try again shortly.", 503)
@@ -2559,16 +2421,13 @@ def alert_attach_media():
         if size <= 0 or size > cap:
             return reject('size')
 
-        # Real length from the file's own header (a few bytes, not a download).
         secs = _mp4_duration_secs(key, size)
         if secs and secs > 0:
             if secs > st['plan']['max_video_secs'] + _DURATION_GRACE_SECS:
                 return reject('duration')
             if size / secs > _MAX_BYTES_PER_SEC:
                 return reject('bitrate')
-        # secs is None/0 (unreadable header): the size cap above is the limit.
 
-        # Thumbnail: just keep it small. Missing is fine.
         try:
             t = eventlet.tpool.execute(r2.head_object, Bucket=bucket, Key=thumb_key)
             if int(t.get('ContentLength', 0)) > _MAX_THUMB_BYTES:
@@ -2649,7 +2508,6 @@ def alerts_sent():
 def alerts_received():
     me = get_jwt_identity()
     try:
-        # Removing someone from your circle also hides their old alerts.
         contacts = set(_alert_contact_ids(me))
         if not contacts:
             return _circle_ok(clusters=[], unseen=0)
@@ -2689,7 +2547,7 @@ def alerts_received():
 
         clusters = []
         for uid, lst in by_user.items():
-            lst.sort(key=lambda x: x['_t'])  # oldest first
+            lst.sort(key=lambda x: x['_t'])
             groups, cur = [], [lst[0]]
             for it in lst[1:]:
                 if it['_t'] - cur[-1]['_t'] > timedelta(minutes=30):
@@ -2749,15 +2607,6 @@ def alerts_mark_read():
         logging.error(f"alerts_mark_read error: {e}")
         return _circle_bad("Server error", 500)
 
-# Every limit lives here. The premium page, /api/entitlements and the
-# enforcement all read this, so changing a number changes them all.
-PLAN_LIMITS = {
-    'free':    {'circle_max': 2,  'alerts_per_day': 3,  'max_video_secs': 30,
-                'can_download': False, 'can_use_map': False},
-    'premium': {'circle_max': 10, 'alerts_per_day': 30, 'max_video_secs': 120,
-                'can_download': True,  'can_use_map': True},
-}
-
 
 def premium_status(user_id):
     """Premium = premium_until is in the future. is_premium=true with NO date is a
@@ -2769,7 +2618,7 @@ def premium_status(user_id):
         row = (r.json() or [{}])[0]
         until = _alert_parse_ts(row['premium_until']) if row.get('premium_until') else None
         active = until > datetime.now(timezone.utc) if until else bool(row.get('is_premium'))
-        if until and row.get('is_premium') and not active:        # expired: drop the stale flag
+        if until and row.get('is_premium') and not active:
             requests.patch(_alert_sb('users'), headers=_supabase_headers(), timeout=_SB_TIMEOUT,
                            params={'id': f'eq.{user_id}'}, json={'is_premium': False})
         return {'is_premium': active,
@@ -2810,25 +2659,24 @@ def premium_settle(ref):
         if rows[0]['status'] == 'paid':
             return 'already'
 
-        # Never trust a webhook or a redirect. Ask Korapay directly.
         k = requests.get(f'{KORA_API}/charges/{ref}', timeout=12,
                          headers={'Authorization': f"Bearer {os.getenv('KORAPAY_SECRET_KEY')}"})
         if k.status_code == 404:
-            return 'pending'                                      # not paid yet
+            return 'pending'
         k.raise_for_status()
         charge = k.json().get('data') or {}
         if charge.get('reference') not in (None, ref):
             return 'error'
         state = str(charge.get('status', '')).lower()
 
-        if state == 'success':       # applied inside ONE database transaction (premium.sql)
+        if state == 'success':
             a = requests.post(_alert_sb('rpc/apply_premium_order'), headers=_supabase_headers(),
                               timeout=_SB_TIMEOUT,
                               json={'p_reference': ref, 'p_amount': float(charge.get('amount') or 0)})
             a.raise_for_status()
             result = a.json().get('result', 'error')
             logging.info(f"premium order {ref}: {result}")
-            if result == 'paid':      # applied just now (not 'already'): tell the phone once
+            if result == 'paid':
                 _premium_push(ref)
             return result
         if state == 'failed':
@@ -2840,24 +2688,6 @@ def premium_settle(ref):
     except Exception as e:
         logging.error(f"premium_settle error: {e}")
         return 'error'
-
-
-def _read_discount():
-    """Whole-number percent off, clamped to 0..99. Bad or missing -> 0."""
-    try:
-        d = int(str(os.getenv('PREMIUM_DISCOUNT_PERCENT', '0')).strip() or 0)
-    except (TypeError, ValueError):
-        logging.warning('PREMIUM_DISCOUNT_PERCENT is not a whole number, using 0')
-        return 0
-    return max(0, min(99, d))
-
-
-# The one variable the rest of the file reads. Change it here (or later make it
-# read from a database row) and the offer, the checkout and the app all follow.
-PREMIUM_DISCOUNT_PERCENT = _read_discount()
-
-# Korapay will not take a charge below its minimum, so never go under this.
-MIN_CHARGE_NAIRA = 100
 
 
 def get_discount_percent():
@@ -2875,27 +2705,23 @@ def price_breakdown(original, discount=None):
     original = int(original)
     final = (original * (100 - d) + 50) // 100
     final = max(final, min(original, MIN_CHARGE_NAIRA))
-    if final >= original:                      # nothing actually saved
+    if final >= original:
         return {'original': original, 'final': original, 'percent': 0, 'saved': 0}
     saved = original - final
-    if final == MIN_CHARGE_NAIRA and d > 0:    # the floor kicked in: show the real percent
+    if final == MIN_CHARGE_NAIRA and d > 0:
         d = min(d, max(1, round(saved * 100 / original)))
     return {'original': original, 'final': final, 'percent': d, 'saved': saved}
 
 
-# ─────────────────────────────────────────────────────────────
-#  ROUTES
-# ─────────────────────────────────────────────────────────────
 def register_premium_discount(app, limiter, *, sb, headers, timeout, ok, bad,
                               premium_status, premium_settle, plan_limits,
                               price, days, kora_api, public_url):
 
-    # ── what the premium page shows: price, discount, days, features, who you are
     @app.route('/api/premium/offer', methods=['GET'])
     @jwt_required()
     def premium_offer():
         me = get_jwt_identity()
-        try:    # webhook never arrived (server asleep)? re-check this user's recent pending orders
+        try:
             since = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
             for o in requests.get(sb('premium_orders'), headers=headers(), timeout=timeout,
                                   params={'user_id': f'eq.{me}', 'status': 'eq.pending',
@@ -2914,11 +2740,9 @@ def register_premium_discount(app, limiter, *, sb, headers, timeout, ok, bad,
         dur = lambda s: f"{s // 60} minute{'s' if s > 60 else ''}" if s % 60 == 0 else f"{s} seconds"
         return ok(
             is_premium=st['is_premium'], premium_until=st['premium_until'],
-            # price_naira is what the user PAYS. Old app versions that only know
-            # this field therefore still show the right (discounted) amount.
             price_naira=p['final'],
             original_price_naira=p['original'],
-            discount_percent=p['percent'],          # 0 = no discount, app hides the card
+            discount_percent=p['percent'],
             saved_naira=p['saved'],
             days=days,
             period='month' if days == 30 else f'{days} days',
@@ -2935,7 +2759,6 @@ def register_premium_discount(app, limiter, *, sb, headers, timeout, ok, bad,
                  'detail': 'Download any video alert you receive.'},
             ])
 
-    # ── Pay button: create the order, hand back Korapay's checkout link ─────
     @app.route('/api/premium/checkout', methods=['POST'])
     @limiter.limit('10 per hour', key_func=_user_key)
     @jwt_required()
@@ -2950,9 +2773,6 @@ def register_premium_discount(app, limiter, *, sb, headers, timeout, ok, bad,
             if not u or not u[0].get('email'):
                 return bad('Your account has no email. Add one first.')
 
-            # The price is decided HERE, discount included. The app never sends
-            # an amount, name or email. The order stores the DISCOUNTED amount,
-            # so premium_settle's "was enough paid?" check compares against it.
             amount = price_breakdown(price)['final']
             ref = str(uuid.uuid4())
             requests.post(sb('premium_orders'), headers={**headers(), 'Prefer': 'return=minimal'},
@@ -2979,8 +2799,6 @@ def register_premium_discount(app, limiter, *, sb, headers, timeout, ok, bad,
             logging.error(f"premium_checkout error: {e}")
             return bad('Could not start the payment. Try again.', 500)
 
-
-# Registers /api/premium/offer and /api/premium/checkout (discount-aware).
 register_premium_discount(
     app, limiter,
     sb=_alert_sb, headers=_supabase_headers, timeout=_SB_TIMEOUT,
@@ -2992,13 +2810,12 @@ register_premium_discount(
 )
 
 
-# ── Korapay -> us.  Signed, but we still confirm with Korapay before applying ─
 @app.route('/api/premium/webhook', methods=['POST'])
 def premium_webhook():
     secret = os.getenv('KORAPAY_SECRET_KEY')
     if not secret:
         return '', 503
-    try:    # whole-number amounts are read as ints so we re-sign them exactly like JSON.stringify
+    try:
         body = json.loads(request.get_data(),
                           parse_float=lambda s: int(float(s)) if float(s).is_integer() else float(s))
         ref = body['data']['reference']
@@ -3006,7 +2823,6 @@ def premium_webhook():
     except (ValueError, KeyError, TypeError):
         return '', 200
 
-    # Korapay signs ONLY the `data` object: HMAC-SHA256 (hex) with your secret key.
     expected = hmac.new(secret.encode(), signed.encode(), hashlib.sha256).hexdigest()
     sent = request.headers.get('x-korapay-signature', '').strip().lower()
     if not hmac.compare_digest(expected.encode(), sent.encode()):
@@ -3015,19 +2831,8 @@ def premium_webhook():
 
     if str(body.get('event', '')).startswith('charge.') and _alert_valid_uuid(ref):
         if premium_settle(ref) == 'error':
-            return '', 500                      # transient problem: Korapay will retry
+            return '', 500
     return '', 200
-
-
-# ── the page the user lands on after paying (in their browser, not the app) ──
-_PREMIUM_PAGES = {
-    'paid':      ('#8fd9b6', 'Payment received', 'Premium is active. You can close this tab and go back to SafeLens.'),
-    'pending':   ('#f5b942', 'Payment is processing', 'This can take a minute. Go back to SafeLens and tap Check again.'),
-    'error':     ('#f5b942', 'We could not confirm it yet', 'Go back to SafeLens and tap Check again in a minute.'),
-    'failed':    ('#f2735b', 'Payment did not go through', 'Go back to SafeLens to try again.'),
-    'underpaid': ('#f2735b', 'Amount was too low', 'The amount received was less than the price. Please contact support.'),
-    'unknown':   ('#f2735b', 'Link not recognised', 'Go back to SafeLens and start again.'),
-}
 
 
 @app.route('/premium/callback', methods=['GET'])
@@ -3049,7 +2854,6 @@ def premium_callback():
         mimetype='text/html')
 
 
-# ── replacements for the two old functions you deleted ──────────────────────
 @app.route('/api/user/<string:user_id>/premium', methods=['GET'])
 @jwt_required()
 def check_premium_status(user_id):
@@ -3066,6 +2870,7 @@ def is_premium_user(conn, user_id):
     st = premium_status(user_id)
     return bool(st and st['is_premium'])
 
+
 def circle_slots(user_id):
     """Slots in use = accepted contacts (either direction) + requests I sent that
     are still waiting. Requests I RECEIVED don't use a slot until I accept."""
@@ -3079,7 +2884,7 @@ def circle_full_error(user_id):
     """None if this user has a free circle slot, else the 403 to return as-is."""
     st = premium_status(user_id)
     if st is None:
-        raise RuntimeError('premium lookup failed')      # fail closed: a 500, never a free pass
+        raise RuntimeError('premium lookup failed')
     cap, used = st['plan']['circle_max'], circle_slots(user_id)
     if used < cap:
         return None
@@ -3110,8 +2915,6 @@ def alert_limit_error(user_id, alert_key):
                        limit=cap, used=len(sent), is_premium=st['is_premium'])
 
 
-# Replaces the earlier premium_entitlements: same plan limits, plus today's usage
-# so the app can show "2/2 contacts" and "4/6 alerts" without guessing.
 @app.route('/api/entitlements', methods=['GET'])
 @jwt_required()
 def premium_entitlements():
