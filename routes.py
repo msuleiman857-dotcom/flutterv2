@@ -200,6 +200,16 @@ def _user_key():
         return get_remote_address()
 
 
+def _email_key():
+    """Rate-limit by the email in the request body (falls back to IP), so a reset
+    code can't be brute-forced by spreading guesses across many IP addresses."""
+    try:
+        email = str((request.get_json(silent=True) or {}).get('email', '')).strip().lower()
+    except Exception:
+        email = ''
+    return f"email:{email}" if email else get_remote_address()
+
+
 def _r2_range(key, start, end):
     """Read a few bytes of an R2 object (never the whole file)."""
     def _go():
@@ -1307,34 +1317,6 @@ def get_private_messages(user_id, other_id):
         logging.error(f"Get messages error: {e}")
         return jsonify({"status": "error", "message": "An internal server error occurred"}), 500
 
-def is_premium_user(conn, user_id):
-    """Check if user is premium via HTTPS Firewall Bypass"""
-    try:
-        url = f"{os.getenv('SUPABASE_URL')}/rest/v1/users"
-        headers = {
-            "apikey": os.getenv('SUPABASE_SERVICE_KEY'),
-            "Authorization": f"Bearer {os.getenv('SUPABASE_SERVICE_KEY')}"
-        }
-
-        # This is the HTTPS version of "SELECT is_premium FROM users WHERE id = %s"
-        params = {
-            "id": f"eq.{user_id}",
-            "select": "is_premium"
-        }
-
-        response = requests.get(url, headers=headers, params=params)
-
-        if response.status_code == 200:
-            data = response.json()
-            if data and len(data) > 0:
-                return bool(data[0].get('is_premium', False))
-
-        return False
-
-    except Exception as e:
-        logging.error(f"Premium check error: {e}")
-        return False
-
 @app.route("/api/send_message", methods=["POST"])
 @jwt_required()
 def api_send_message():
@@ -1561,6 +1543,8 @@ def request_password_reset():
         return jsonify({"status": "error", "message": "An internal server error occurred"}), 500
 
 @app.route("/api/verify-reset-otp", methods=["POST"])
+@limiter.limit("30 per hour")
+@limiter.limit("5 per 10 minutes;15 per hour", key_func=_email_key)
 def verify_reset_otp():
     data = request.get_json(silent=True) or {}
     email = data.get("email", "").strip().lower() # Normalize for safety
@@ -1630,6 +1614,8 @@ def verify_reset_otp():
         return jsonify({"status": "error", "message": "An internal server error occurred"}), 500
 
 @app.route("/api/reset-password", methods=["POST"])
+@limiter.limit("30 per hour")
+@limiter.limit("5 per 10 minutes;15 per hour", key_func=_email_key)
 def reset_password():
     data = request.get_json(silent=True) or {}
     email = data.get("email", "").strip().lower() # Normalized for safety
@@ -1710,6 +1696,7 @@ def reset_password():
         return jsonify({"status": "error", "message": "An internal server error occurred"}), 500
 
 @app.route('/api/verify-user', methods=['POST'])
+@limiter.limit("30 per minute")
 def verify_user():
     data = request.get_json(silent=True)
     if not data:
@@ -2950,7 +2937,7 @@ def register_premium_discount(app, limiter, *, sb, headers, timeout, ok, bad,
 
     # ── Pay button: create the order, hand back Korapay's checkout link ─────
     @app.route('/api/premium/checkout', methods=['POST'])
-    @limiter.limit('10 per hour')
+    @limiter.limit('10 per hour', key_func=_user_key)
     @jwt_required()
     def premium_checkout():
         me = get_jwt_identity()
