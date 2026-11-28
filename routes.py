@@ -46,6 +46,9 @@ from urllib.parse import urlencode
 from flask import redirect, session, abort, Response
 from werkzeug.middleware.proxy_fix import ProxyFix
 
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
 WEBHOOK_PUBLIC_KEY = os.getenv("WEBHOOK_PUBLIC_KEY")
 
 def verify_webhook_signature(payload, signature_header, public_key_pem):
@@ -73,23 +76,6 @@ r2 = boto3.client(
     region_name='auto',
 )
 
-NIGERIAN_BANKS = {
-    "044": "Access Bank", "058": "GTBank", "033": "UBA", "057": "Zenith Bank", "011": "First Bank", 
-    "214": "FCMB", "070": "Fidelity Bank", "035": "Wema Bank", "050": "Ecobank", "232": "Sterling Bank", 
-    "076": "Polaris Bank", "032": "Union Bank", "221": "Stanbic IBTC", "305": "Opay", "50211": "Kuda Bank", 
-    "090405": "Moniepoint MFB", "100033": "PalmPay", "082": "Keystone Bank", "023": "CitiBank", 
-    "063": "Diamond Bank", "103": "Globus Bank", "107": "Optimus Bank", "104": "Parallex Bank", 
-    "301": "Jaiz Bank", "068": "Standard Chartered", "100": "SunTrust Bank", "215": "Unity Bank", 
-    "030": "Heritage Bank", "101": "Providus Bank", "102": "Titan Trust", "106": "Signature Bank", 
-    "108": "Premium Trust", "060": "Stanbic Mobile", "302": "TAJBank", "303": "Corona Merchant", 
-    "304": "FBNQuest Merchant", "307": "Lotus Bank", "309": "Nova Merchant", "090110": "VFD MFB (Vbank)", 
-    "090175": "Rubies Bank", "090267": "Kredi Money MFB", "090408": "Gromicro MFB", "090550": "Carbon", 
-    "090156": "FairMoney MFB", "50515": "Baxi", "100022": "GoMoney", "90115": "Taj Wallet", "565": "One MFB", 
-    "601": "Fina Trust MFB", "50259": "Sparkle MFB", "090133": "Alat by Wema", "090328": "Eyowo", 
-    "090281": "Mint Finex MFB", "090410": "Migo", "120001": "9PSB", "120002": "Hope PSB", 
-    "120003": "MTN MoMo PSB", "120004": "Airtel SmartCash PSB"
-}
-
 load_dotenv(os.path.expanduser("~/flas/.env"))
 
 def _supabase_headers():
@@ -98,14 +84,6 @@ def _supabase_headers():
         "Authorization": f"Bearer {os.getenv('SUPABASE_SERVICE_KEY')}",
         "Content-Type": "application/json",
     }
-
-
-# ── Shared HTTP session for the chat hot path ───────────────────────────────
-# Bare requests.get/post() opens a brand-new TCP+TLS connection on every call.
-# A pooled Session keeps connections alive and reuses them. Retries are limited
-# to *connection setup* failures, so a send can never be duplicated.
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 
 _sb = requests.Session()
 _sb.mount("https://", HTTPAdapter(
@@ -183,7 +161,7 @@ ENCRYPTION_KEY = os.getenv("ENCRYPTION_KEY")
 fernet = Fernet(ENCRYPTION_KEY)
 
 app = Flask(__name__)
-app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=3, x_proto=1)
 CORS(app)
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode='eventlet')
 
@@ -407,51 +385,6 @@ def upload_profile_pic():
         logging.error(f"upload_profile_pic error: {e}")
         return jsonify({'success': False, 'message': 'Internal server error'}), 500
 
-@app.route('/api/payments/exists', methods=['GET'])
-@jwt_required()
-def payment_exists():
-    try:
-        user_id = get_jwt_identity()
-        other_id = request.args.get('other_id')
-
-        if not other_id:
-            return jsonify({"exists": False}), 400
-
-        supabase_url = os.getenv('SUPABASE_URL')
-        supabase_key = os.getenv('SUPABASE_SERVICE_KEY')
-        headers = {
-            "apikey": supabase_key,
-            "Authorization": f"Bearer {supabase_key}"
-        }
-
-        res = requests.get(
-            f"{supabase_url}/rest/v1/payments",
-            headers=headers,
-            params={
-                "or": f"(and(payer_id.eq.{user_id},recipient_id.eq.{other_id}),and(payer_id.eq.{other_id},recipient_id.eq.{user_id}))",
-                "status": "eq.success",
-                "concluded": "eq.false",        # ← only unreleased payments
-                "select": "id,payer_id,reference",  # ← add reference here
-                "order": "created_at.desc", 
-                "limit": "1"
-            }
-        )
-
-        if res.status_code == 200 and res.json():
-            row = res.json()[0]
-            is_payer = str(row['payer_id']) == str(user_id)
-            return jsonify({
-                "exists": True,
-                "is_payer": is_payer,
-                "reference": row['reference']   # ← return it
-            }), 200
-
-        return jsonify({"exists": False, "is_payer": False, "reference": None}), 200
-
-    except Exception as e:
-        logging.error(f"payment_exists error: {e}")
-        return jsonify({"exists": False, "is_payer": False, "reference": None}), 500
-
 def get_payout_status(reference, kora_headers, kora_api_base, timeout=15):
     """
     Source-of-truth check: does Kora already have a record of this payout reference?
@@ -551,132 +484,6 @@ def get_user_profile(user_id):
         logging.error(f"get_user_profile error: {e}")
         return jsonify({"status": "error", "message": "Internal server error"}), 500
 
-def _check_single_bank(bank_code, bank_name, account_number, headers):
-    """Silently hits Kora API to verify if account matches the specific bank."""
-    try:
-        url = "https://api.korapay.com/merchant/api/v1/misc/banks/resolve"
-        payload = {"bank": bank_code, "account": account_number, "currency": "NGN"}
-        res = requests.post(url, json=payload, headers=headers, timeout=4)
-        res_json = res.json()
-        
-        if res.status_code == 200 and res_json.get("status") is True:
-            return {
-                "bank_name": bank_name,
-                "bank_code": bank_code,
-                "account_name": res_json.get("data", {}).get("account_name")
-            }
-    except Exception:
-        pass
-    return None
-
-@app.route('/api/payout/resolve-account', methods=['POST'])
-@jwt_required()
-def resolve_bank_account():
-    try:
-        data = request.get_json(silent=True) or {}
-        account_number = data.get('account_number')
-        bank_code = data.get('bank_code') # From dropdown input
-
-        if not account_number or len(str(account_number).strip()) < 10:
-            return jsonify({"status": "error", "success": False, "message": "Valid 10-digit account number is required"}), 400
-            
-        if not bank_code:
-            return jsonify({"status": "error", "success": False, "message": "Bank institution selection is required"}), 400
-
-        bank_name = NIGERIAN_BANKS.get(str(bank_code), "Unknown Bank")
-
-        # 🌟 EXACT RECONSTRUCTION FROM YOUR ORIGINAL WORKING PATH CONFIG
-        url = "https://api.korapay.com/merchant/api/v1/misc/banks/resolve"
-        
-        headers = {
-            "Authorization": f"Bearer {os.getenv('KORAPAY_SECRET_KEY')}",
-            "Content-Type": "application/json"
-        }
-        
-        # 🌟 EXACT PAYLOAD KEYS FROM YOUR SCRIPT
-        payload = {
-            "bank": str(bank_code).strip(),
-            "account": str(account_number).strip(),
-            "currency": "NGN"
-        }
-
-        logging.info(f"Direct manual check for {bank_name} ({bank_code}) - Acct: {account_number}")
-        
-        response = requests.post(url, headers=headers, json=payload, timeout=10)
-
-        if response.status_code == 200 and response.text:
-            try:
-                res_json = response.json()
-                if res_json.get("status") is True and "data" in res_json:
-                    account_name = res_json["data"].get("account_name")
-                    if account_name:
-                        return jsonify({
-                            "status": "success",
-                            "success": True,
-                            "account_name": account_name
-                        }), 200
-            except json.JSONDecodeError:
-                logging.error(f"Malformed JSON data received from gateway.")
-
-        logging.warning(f"Korapay API Refusal (Status {response.status_code}): {response.text}")
-
-        return jsonify({
-            "status": "error",
-            "success": False,
-            "message": f"Could not verify details with {bank_name}. Please confirm credentials."
-        }), 404
-
-    except Exception as e:
-        logging.error(f"Manual account resolution processing crash: {e}")
-        return jsonify({"status": "error", "success": False, "message": "Internal verification error occurred"}), 500
-
-@app.route('/api/payout/save-link', methods=['POST'])
-@jwt_required()
-def save_bank_link():
-    try:
-        data = request.get_json()
-        if not data:
-            return jsonify({"success": False, "message": "Missing request payload body"}), 400
-            
-        owner_id = data.get('owner_id')
-        account_number = data.get('account_number')
-        acct_name = data.get('acct_name')
-        bank_code = data.get('bank_code')
-        bank_name = data.get('bank_name')
-        
-        if not all([owner_id, account_number, acct_name, bank_code, bank_name]):
-            return jsonify({"success": False, "message": "Missing required linkage fields"}), 400
-
-        # ✨ INSERT / UPDATE LINKED BANK IN SUPABASE VIA REST API
-        # ✨ FIXED: Added '?on_conflict=owner_id' to target the unique column constraint for merging
-        url = f"{os.getenv('SUPABASE_URL')}/rest/v1/linked_bank?on_conflict=owner_id"
-        
-        headers = {
-            "apikey": os.getenv('SUPABASE_SERVICE_KEY'),
-            "Authorization": f"Bearer {os.getenv('SUPABASE_SERVICE_KEY')}",
-            "Content-Type": "application/json",
-            "Prefer": "resolution=merge-duplicates" # Now it knows exactly what to merge on duplicate!
-        }
-        payload = {
-            "owner_id": str(owner_id),
-            "account_number": str(account_number),
-            "acct_name": str(acct_name),
-            "bank_code": str(bank_code),
-            "bank_name": str(bank_name)
-        }
-
-        response = requests.post(url, headers=headers, json=payload)
-
-        if response.status_code in [200, 201]:
-            return jsonify({"success": True, "message": "Bank account linked successfully!"}), 200
-        else:
-            logging.error(f"Supabase error linking bank: {response.text}")
-            return jsonify({"success": False, "message": f"Database rejected linkage: {response.text}"}), 500
-
-    except Exception as e:
-        logging.error(f"Exception in save_bank_link: {str(e)}")
-        return jsonify({"success": False, "message": f"Internal server exception error: {str(e)}"}), 500
-
 @app.route('/api/update_location', methods=['POST'])
 @jwt_required()
 def update_location():
@@ -762,42 +569,6 @@ def get_user_location(user_id):
     except Exception as e:
         logging.error(f"get_user_location error: {e}")
         return jsonify({"success": False}), 500
-
-@app.route('/api/payout/cancel', methods=['POST'])
-@jwt_required()
-def cancel_payout():
-    """Destroys the pending payment row when the user backs out."""
-    try:
-        user_id = get_jwt_identity()
-        data = request.get_json(silent=True) or {}
-        reference = data.get('reference')
-        
-        if not reference:
-            return jsonify({"status": "error", "message": "Reference required"}), 400
-
-        url = f"{os.getenv('SUPABASE_URL')}/rest/v1/payments"
-        headers = {
-            "apikey": os.getenv('SUPABASE_SERVICE_KEY'),
-            "Authorization": f"Bearer {os.getenv('SUPABASE_SERVICE_KEY')}"
-        }
-        # Only delete if it's pending, belongs to this user, and matches the reference
-        params = {
-            "reference": f"eq.{reference}",
-            "payer_id": f"eq.{user_id}",
-            "status": "eq.pending"
-        }
-        
-        res = requests.delete(url, headers=headers, params=params)
-        
-        if res.status_code in (200, 204):
-            return jsonify({"status": "success", "message": "Payment row destroyed"}), 200
-        else:
-            logging.error(f"Failed to delete payment: {res.text}")
-            return jsonify({"status": "error", "message": "Failed to delete"}), 500
-
-    except Exception as e:
-        logging.error(f"Cancel payout error: {e}")
-        return jsonify({"status": "error", "message": "Internal server error"}), 500
 
 def _haversine_km(lat1, lon1, lat2, lon2):
     """Straight-line distance in km between two lat/lng points."""
