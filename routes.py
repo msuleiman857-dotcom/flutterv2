@@ -51,6 +51,7 @@ from security import (
 load_dotenv(os.path.expanduser("~/flas/.env"))
 
 WEBHOOK_PUBLIC_KEY = os.getenv("WEBHOOK_PUBLIC_KEY")
+SUPPORT_EMAIL = os.getenv('SUPPORT_EMAIL')
 FLASK_SECRET_KEY = os.getenv("FLASK_SECRET_KEY")
 BRIDGE_KEY = os.getenv("BRIDGE_KEY")
 ENCRYPTION_KEY = os.getenv("ENCRYPTION_KEY")
