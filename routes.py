@@ -2929,3 +2929,62 @@ def premium_entitlements():
     except Exception as e:
         logging.error(f"premium_entitlements error: {e}")
         return _circle_bad('Server error.', 500)
+
+def _deletion_db(method, table, **kw):
+    headers = {**_supabase_headers(), **kw.pop("extra", {})}
+    r = _sb.request(method, _alert_sb(table), headers=headers, timeout=_SB_TIMEOUT, **kw)
+    r.raise_for_status()
+    return r
+
+
+@app.route('/delete', methods=['GET', 'POST'])
+@limiter.limit("10 per hour", methods=['POST'])
+def delete_account_page():
+    if request.method == 'GET':
+        return render_template('delete.html', support=SUPPORT_EMAIL)
+
+    data = request.get_json(silent=True) or {}
+    email = str(data.get('email', '')).strip().lower()
+    code = str(data.get('code', '')).strip()
+    if '@' not in email:
+        return jsonify({"message": "Enter a valid email address."}), 400
+
+    try:
+        if not code:  # step 1: email a code to the owner
+            rows = _deletion_db("GET", "users",
+                                params={"select": "id", "email": f"eq.{email}"}).json()
+            if rows:
+                new_code = str(generate_reset_code())
+                expires = datetime.now(timezone.utc) + timedelta(minutes=10)
+                _deletion_db("POST", "deletion_requests",
+                             extra={"Prefer": "resolution=merge-duplicates"},
+                             params={"on_conflict": "user_id"},
+                             json={"user_id": rows[0]["id"], "email": email,
+                                   "code": new_code, "attempts": 0,
+                                   "code_expires": expires.isoformat()})
+                send_verify_email(email, new_code)
+            return jsonify({"next": "code",
+                            "message": "If an account uses that email, we sent it a code."})
+
+        # step 2: the code proves they own the email
+        rows = _deletion_db("GET", "deletion_requests", params={
+            "select": "user_id,code,attempts,confirmed_at", "email": f"eq.{email}",
+            "code_expires": f"gt.{datetime.now(timezone.utc).isoformat()}"}).json()
+        row = rows[0] if rows else None
+        if not row or row["attempts"] >= 5:
+            return jsonify({"message": "That code is wrong or expired. Refresh and try again."}), 400
+        match = {"user_id": f"eq.{row['user_id']}"}
+        if not hmac.compare_digest(row["code"].encode(), code.encode()):
+            _deletion_db("PATCH", "deletion_requests", params=match,
+                         json={"attempts": row["attempts"] + 1})
+            return jsonify({"message": "That code is wrong. Check it and try again."}), 400
+        if not row["confirmed_at"]:  # repeat requests keep the first date
+            _deletion_db("PATCH", "deletion_requests", params=match,
+                         json={"confirmed_at": datetime.now(timezone.utc).isoformat()})
+        return jsonify({"next": "done",
+                        "message": "Your account is scheduled for deletion, 30 days "
+                                   "from your first confirmed request. To cancel, "
+                                   f"email {SUPPORT_EMAIL}."})
+    except Exception as e:
+        logging.error(f"deletion request failed: {e}")
+        return jsonify({"message": "Something went wrong. Please try again."}), 500
