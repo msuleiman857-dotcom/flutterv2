@@ -105,7 +105,7 @@ DELETE_PAGE = r"""<!doctype html>
   <h1>Delete your account</h1>
   <ol>
     <li>Confirm your email with a code.</li>
-    <li>You have 30 days to cancel by emailing <a href="mailto:sapahost@gmail.com">sapahost@gmail.com</a>.</li>
+    <li>You have 30 days to cancel by emailing <a href="mailto:__SUPPORT__">__SUPPORT__</a>.</li>
     <li>Your account is then permanently deleted.</li>
   </ol>
   <form id="f">
@@ -3015,7 +3015,7 @@ def _deletion_db(method, table, **kw):
 @limiter.limit("10 per hour", methods=['POST'])
 def delete_account_page():
     if request.method == 'GET':
-        return DELETE_PAGE
+        return DELETE_PAGE.replace("__SUPPORT__", SUPPORT_EMAIL or "")
 
     data = request.get_json(silent=True) or {}
     email = str(data.get('email', '')).strip().lower()
