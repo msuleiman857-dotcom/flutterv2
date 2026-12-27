@@ -75,6 +75,80 @@ _pic_cache = {}
 active_users = {}
 premium_cache = {}
 
+SUPPORT_EMAIL = "sapahost@gmail.com"
+
+
+DELETE_PAGE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Delete your account</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;
+       background:radial-gradient(circle at 50% -10%,#311A00,#0A0E17 55%);
+       color:#F4EFE6;font:16px/1.55 system-ui,sans-serif}
+  main{width:100%;max-width:420px;background:#151B29;border:1px solid #263044;
+       border-radius:24px;padding:32px 24px}
+  h1{font-size:28px;line-height:1.15;margin:0 0 20px;letter-spacing:-.02em}
+  ol{list-style:none;margin:0 0 28px;padding:0 0 0 18px;border-left:2px solid #263044;color:#9AA6BD}
+  li{position:relative;margin-bottom:14px}
+  li::before{content:"";position:absolute;left:-24px;top:7px;width:10px;height:10px;
+             border-radius:50%;background:#FFB020}
+  li:last-child::before{background:#FF5A4F}
+  label{display:block;margin-bottom:8px}
+  input,button{width:100%;font:inherit;border-radius:14px;padding:15px 16px}
+  input{background:#0A0E17;color:#F4EFE6;border:1px solid #263044;margin-bottom:14px}
+  button{background:#FF5A4F;color:#0A0E17;border:0;font-weight:700;cursor:pointer}
+  button:disabled{opacity:.5}
+  input:focus-visible,button:focus-visible{outline:3px solid #FFB020;outline-offset:2px}
+  #msg{margin:18px 0 0;min-height:1.5em}
+  a{color:#FFB020}
+  [hidden]{display:none}
+</style></head><body><main>
+  <h1>Delete your account</h1>
+  <ol>
+    <li>Confirm your email with a code.</li>
+    <li>You have 30 days to cancel by emailing <a href="mailto:sapahost@gmail.com">sapahost@gmail.com</a>.</li>
+    <li>Your account is then permanently deleted.</li>
+  </ol>
+  <form id="f">
+    <label for="email">Account email</label>
+    <input id="email" type="email" required autocomplete="email">
+    <div id="codebox" hidden>
+      <label for="code">Code from your email</label>
+      <input id="code" autocomplete="one-time-code">
+    </div>
+    <button id="btn">Email me a code</button>
+  </form>
+  <p id="msg" role="status"></p>
+</main><script>
+  const $ = id => document.getElementById(id);
+  $('f').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    $('btn').disabled = true;
+    $('msg').textContent = 'Sending...';
+    try {
+      const r = await fetch('/delete', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({email: $('email').value, code: $('code').value})
+      });
+      const data = await r.json();
+      $('msg').textContent = data.message;
+      if (data.next === 'code') {
+        $('codebox').hidden = false;
+        $('code').required = true;
+        $('email').readOnly = true;
+        $('btn').textContent = 'Delete my account';
+      }
+      if (data.next === 'done') $('f').hidden = true;
+    } catch (err) {
+      $('msg').textContent = 'Not sent. Check your connection and try again.';
+    }
+    $('btn').disabled = false;
+  });
+</script></body></html>
+"""
+
 _UPLOAD_NAME_RE = re.compile(
     r'alert-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.(mp4|mov|jpg)')
 
@@ -2931,6 +3005,8 @@ def premium_entitlements():
         logging.error(f"premium_entitlements error: {e}")
         return _circle_bad('Server error.', 500)
 
+
+
 def _deletion_db(method, table, **kw):
     headers = {**_supabase_headers(), **kw.pop("extra", {})}
     r = _sb.request(method, _alert_sb(table), headers=headers, timeout=_SB_TIMEOUT, **kw)
@@ -2942,7 +3018,7 @@ def _deletion_db(method, table, **kw):
 @limiter.limit("10 per hour", methods=['POST'])
 def delete_account_page():
     if request.method == 'GET':
-        return render_template('delete.html', support=SUPPORT_EMAIL)
+        return DELETE_PAGE
 
     data = request.get_json(silent=True) or {}
     email = str(data.get('email', '')).strip().lower()
