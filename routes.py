@@ -20,7 +20,7 @@ import secrets
 from urllib.parse import urlencode
 
 import boto3
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, render_template
 from flask_limiter import Limiter
 from flask_socketio import SocketIO
 from flask_limiter.util import get_remote_address
