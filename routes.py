@@ -75,9 +75,6 @@ _pic_cache = {}
 active_users = {}
 premium_cache = {}
 
-SUPPORT_EMAIL = "sapahost@gmail.com"
-
-
 DELETE_PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
